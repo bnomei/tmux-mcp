@@ -733,7 +733,20 @@ pub async fn list_panes(window_id: &str, socket: Option<&str>) -> Result<Vec<Pan
     Ok(parse_panes(output.trim(), window_id))
 }
 
-/// Capture pane scrollback/history as text for tools and partial command output.
+/// Capture pane text for tools and partial command output.
+///
+/// `lines` is a scrollback budget used only when both `start` and `end` are
+/// `None` (`-S -N -E -` = up to N history lines plus the whole visible screen;
+/// it is neither a row count nor a tail). `start`/`end` pass through to tmux's
+/// `-S`/`-E` top-anchored addressing: `0` = first visible row, positive walks
+/// down the screen, negative = history above the screen, `end` inclusive.
+/// tmux clamps out-of-range endpoints inward rather than erroring: below the
+/// start of history clamps to the oldest line, past the last screen row clamps
+/// to that row. Inverted ranges are normalized.
+///
+/// Capture mode is validated up front; combining `lines` with `start` or
+/// `end`, or setting only one of `start`/`end`, is rejected. All of `lines`,
+/// `start`, and `end` unset selects the default budget (200).
 pub async fn capture_pane(
     pane_id: &str,
     lines: Option<u32>,
@@ -743,6 +756,8 @@ pub async fn capture_pane(
     join: bool,
     socket: Option<&str>,
 ) -> Result<String> {
+    let mode = capture_mode(lines, start, end)?;
+
     let mut args: Vec<String> = vec![
         "capture-pane".into(),
         "-p".into(),
@@ -757,26 +772,69 @@ pub async fn capture_pane(
         args.push("-J".into());
     }
 
-    if start.is_some() || end.is_some() {
-        let start_val = start.unwrap_or(0);
-        args.push("-S".into());
-        args.push(start_val.to_string());
-        args.push("-E".into());
-        if let Some(end_val) = end {
-            args.push(end_val.to_string());
-        } else {
+    match mode {
+        CaptureMode::Range { start, end } => {
+            args.push("-S".into());
+            args.push(start.to_string());
+            args.push("-E".into());
+            args.push(end.to_string());
+        }
+        CaptureMode::Budget { lines } => {
+            args.push("-S".into());
+            args.push(format!("-{lines}"));
+            args.push("-E".into());
             args.push("-".into());
         }
-    } else {
-        let lines_val = lines.unwrap_or(200);
-        args.push("-S".into());
-        args.push(format!("-{lines_val}"));
-        args.push("-E".into());
-        args.push("-".into());
+        CaptureMode::DefaultBudget => {
+            args.push("-S".into());
+            args.push(format!("-{}", default_capture_budget()));
+            args.push("-E".into());
+            args.push("-".into());
+        }
     }
 
     let arg_refs: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
     execute_tmux_with_socket(&arg_refs, socket).await
+}
+
+/// The selected capture addressing mode after argument validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    /// Explicit `-S start -E end` range (both endpoints inclusive).
+    Range { start: i32, end: i32 },
+    /// Explicit `lines` scrollback budget.
+    Budget { lines: u32 },
+    /// Neither `lines` nor `start`/`end` given; the historical default budget.
+    DefaultBudget,
+}
+
+/// Resolve and validate the capture addressing mode.
+///
+/// Accepted: `lines` alone, both `start` and `end` together, or none of them
+/// (default budget 200). Rejected with [`Error::InvalidArgument`]: `lines`
+/// mixed with either `start` or `end`, and `start`/`end` set unpaired.
+fn capture_mode(lines: Option<u32>, start: Option<i32>, end: Option<i32>) -> Result<CaptureMode> {
+    match (lines, start, end) {
+        (None, None, None) => Ok(CaptureMode::DefaultBudget),
+        (Some(lines), None, None) => Ok(CaptureMode::Budget { lines }),
+        (None, Some(start), Some(end)) => Ok(CaptureMode::Range { start, end }),
+        (None, Some(_), None) => Err(Error::InvalidArgument {
+            message: "capture-pane requires `end` when `start` is set (or omit both and use `lines`)"
+                .to_string(),
+        }),
+        (None, None, Some(_)) => Err(Error::InvalidArgument {
+            message: "capture-pane requires `start` when `end` is set (or omit both and use `lines`)"
+                .to_string(),
+        }),
+        _ => Err(Error::InvalidArgument {
+            message: "capture-pane `lines` cannot be combined with `start`/`end`; pass `lines` alone or both `start` and `end`"
+                .to_string(),
+        }),
+    }
+}
+
+fn default_capture_budget() -> u32 {
+    200
 }
 
 /// List attached clients; maps tmux "no clients" to an empty vec rather than error.
@@ -3345,6 +3403,127 @@ mod tests {
             .await
             .expect("capture pane");
         assert!(content.contains("stub-output"));
+    }
+
+    fn fresh_capture_log() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempdir().expect("capture log dir");
+        let path = dir.path().join("capture.log");
+        (dir, path)
+    }
+
+    fn read_capture_argv(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path)
+            .expect("read capture log")
+            .trim()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn capture_pane_budget_mode_sends_history_budget_argv() {
+        let mut stub = TmuxStub::new();
+        let (_guard, log) = fresh_capture_log();
+        stub.set_var("TMUX_STUB_CAPTURE_LOG", &log);
+
+        capture_pane("%1", Some(7), false, None, None, false, None)
+            .await
+            .expect("capture pane");
+
+        let argv = read_capture_argv(&log);
+        assert!(
+            argv.contains("-p -t %1 -S -7 -E -"),
+            "budget mode argv mismatch: {argv}"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_pane_default_budget_is_200() {
+        let mut stub = TmuxStub::new();
+        let (_guard, log) = fresh_capture_log();
+        stub.set_var("TMUX_STUB_CAPTURE_LOG", &log);
+
+        capture_pane("%1", None, false, None, None, false, None)
+            .await
+            .expect("capture pane");
+
+        let argv = read_capture_argv(&log);
+        assert!(
+            argv.contains("-S -200 -E -"),
+            "default budget argv mismatch: {argv}"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_pane_range_mode_sends_both_endpoints() {
+        let mut stub = TmuxStub::new();
+        let (_guard, log) = fresh_capture_log();
+        stub.set_var("TMUX_STUB_CAPTURE_LOG", &log);
+
+        capture_pane("%1", None, true, Some(-3), Some(-1), true, None)
+            .await
+            .expect("capture pane");
+
+        let argv = read_capture_argv(&log);
+        assert!(
+            argv.contains("-p -t %1 -e -J -S -3 -E -1"),
+            "range mode argv mismatch: {argv}"
+        );
+    }
+
+    fn assert_invalid_argument(result: Result<String>, needle: &str) {
+        match result.unwrap_err() {
+            Error::InvalidArgument { message } => {
+                assert!(
+                    message.contains(needle),
+                    "message {message:?} lacks {needle:?}"
+                )
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_pane_rejects_lines_mixed_with_start() {
+        let _stub = TmuxStub::new();
+        assert_invalid_argument(
+            capture_pane("%1", Some(8), false, Some(-3), None, false, None).await,
+            "cannot be combined",
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_pane_rejects_lines_mixed_with_end() {
+        let _stub = TmuxStub::new();
+        assert_invalid_argument(
+            capture_pane("%1", Some(8), false, None, Some(-1), false, None).await,
+            "cannot be combined",
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_pane_rejects_lines_mixed_with_both() {
+        let _stub = TmuxStub::new();
+        assert_invalid_argument(
+            capture_pane("%1", Some(8), false, Some(-3), Some(-1), false, None).await,
+            "cannot be combined",
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_pane_rejects_lone_start() {
+        let _stub = TmuxStub::new();
+        assert_invalid_argument(
+            capture_pane("%1", None, false, Some(-3), None, false, None).await,
+            "requires `end`",
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_pane_rejects_lone_end() {
+        let _stub = TmuxStub::new();
+        assert_invalid_argument(
+            capture_pane("%1", None, false, None, Some(-1), false, None).await,
+            "requires `start`",
+        );
     }
 
     #[tokio::test]

@@ -492,10 +492,10 @@ Only tracked-command result resources support `resources/subscribe`; read the re
 | URI | Description |
 | --- | --- |
 | `tmux://server/info` | JSON with default socket and SSH context. |
-| `tmux://pane/{paneId}` | Last 200 lines from a pane as plain text. |
-| `tmux://pane/{paneId}/info` | Pane metadata as JSON. |
-| `tmux://pane/{paneId}/tail/{lines}` | Tail N lines from a pane as plain text. |
-| `tmux://pane/{paneId}/tail/{lines}/ansi` | Tail N lines from a pane with ANSI colors. |
+| `tmux://pane/{paneId}` | Pane text (default scrollback budget: up to 200 history lines plus the visible screen) as plain text. |
+| `tmux://pane/{paneId}/info` | Pane metadata as JSON, including width and height. |
+| `tmux://pane/{paneId}/tail/{lines}` | Pane text with scrollback budget N: up to N history lines plus the ENTIRE visible screen. Not a literal last-N-rows tail. |
+| `tmux://pane/{paneId}/tail/{lines}/ansi` | Same capture as `tail/{lines}` with ANSI colors preserved. |
 | `tmux://window/{windowId}/info` | Window metadata as JSON. |
 | `tmux://session/{sessionId}/tree` | Session, window, and pane snapshot as JSON. |
 | `tmux://clients` | tmux clients as JSON. |
