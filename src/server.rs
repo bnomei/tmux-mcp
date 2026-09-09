@@ -327,13 +327,30 @@ pub struct CapturePaneInput {
     /// Pane target id (`%N`).
     #[serde(rename = "paneId")]
     pub pane_id: String,
-    /// History line budget when start/end are omitted.
+    /// Scrollback (history) line budget, used only when none of `start`/`end`
+    /// is set (combining `lines` with either is an error). NOT a row count and
+    /// NOT a tail: `tmux capture-pane -S -N -E -` returns up to N history lines
+    /// above the visible screen PLUS the entire visible screen. `0` returns
+    /// only the visible screen; values larger than the history return all
+    /// available history plus the screen. Bare calls default to 200.
     pub lines: Option<u32>,
     /// Keep SGR/escape sequences when true.
     pub colors: Option<bool>,
-    /// Start line offset (negative counts from the bottom).
+    /// Start line offset; must be paired with `end` and never combined with
+    /// `lines` (a lone `start` is an error). tmux `-S` semantics, 0-based from
+    /// the TOP of the visible screen: `0` is the first visible row, positive
+    /// values walk DOWN the screen, negative values address history lines
+    /// ABOVE the screen (`-1` is the history line immediately above the
+    /// screen top). Offsets are clamped, not rejected: values below the start
+    /// of history clamp to the oldest available line, and values past the
+    /// last screen row clamp to that row.
     pub start: Option<i32>,
-    /// End line offset (negative counts from the bottom).
+    /// End line offset; must be paired with `start` and never combined with
+    /// `lines` (a lone `end` is an error). tmux `-E` semantics; INCLUSIVE.
+    /// Same anchor as `start`: `0` is the first visible row and `height - 1`
+    /// the last. Ranges with `end < start` are normalized (swapped); each
+    /// endpoint past the bottom of the screen clamps to the last visible row
+    /// (a fully beyond-bottom range returns that row, not an error).
     pub end: Option<i32>,
     /// Join soft-wrapped lines when true.
     pub join: Option<bool>,
@@ -1347,7 +1364,7 @@ impl TmuxMcpServer {
 
     #[tool(
         name = "capture-pane",
-        description = "Read screen content and scrollback from a pane. Returns plain text of pane contents. Use to check state, tail logs, or verify interactive steps; avoid send-keys+send-enter+capture-pane for routine command output; prefer execute-command + get-command-result.",
+        description = "Read screen content and scrollback from a pane. Returns plain text of pane contents. Choose one addressing mode: (a) `lines` alone - a scrollback budget (tmux -S -N -E -): up to N history lines above the screen PLUS the ENTIRE visible screen; not a tail; bare calls default to 200; (b) both `start` and `end` - a row range, tmux -S/-E top-anchored addressing: 0 is the first visible row, positive values walk down the screen, negative values are history lines above the screen, end is inclusive (start=-3,end=-1 returns three history lines above the screen, NOT the last three rows). Mixing `lines` with `start`/`end`, or setting only one of `start`/`end`, is an error. Offsets are clamped, not rejected: values before the start of history clamp to the oldest line, values past the last screen row clamp to that row (a fully beyond-bottom range returns the bottom row, not an error); inverted ranges are normalized. For last-N-rows, get the pane height from tmux://pane/{paneId}/info and use start = height-N, end = height-1. Use to check state, tail logs, or verify interactive steps; avoid send-keys+send-enter+capture-pane for routine command output; prefer execute-command + get-command-result.",
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     async fn capture_pane(
@@ -5265,6 +5282,63 @@ mod tests {
             .expect("capture pane");
         assert_eq!(result.is_error, Some(false));
         assert_eq!(first_text(&result), "No content captured");
+    }
+
+    async fn capture_pane_with(
+        server: &TmuxMcpServer,
+        lines: Option<u32>,
+        start: Option<i32>,
+        end: Option<i32>,
+    ) -> CallToolResult {
+        server
+            .capture_pane(Parameters(CapturePaneInput {
+                pane_id: "%1".into(),
+                lines,
+                colors: None,
+                start,
+                end,
+                join: None,
+                socket: None,
+            }))
+            .await
+            .expect("capture pane")
+    }
+
+    #[tokio::test]
+    async fn capture_pane_rejects_lines_with_start() {
+        let _stub = TmuxStub::new();
+        let server = server_default();
+        let result = capture_pane_with(&server, Some(5), Some(-3), None).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("cannot be combined"));
+    }
+
+    #[tokio::test]
+    async fn capture_pane_rejects_lone_start() {
+        let _stub = TmuxStub::new();
+        let server = server_default();
+        let result = capture_pane_with(&server, None, Some(-3), None).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("requires `end`"));
+    }
+
+    #[tokio::test]
+    async fn capture_pane_rejects_lone_end() {
+        let _stub = TmuxStub::new();
+        let server = server_default();
+        let result = capture_pane_with(&server, None, None, Some(-1)).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("requires `start`"));
+    }
+
+    #[tokio::test]
+    async fn capture_pane_range_mode_succeeds() {
+        let mut stub = TmuxStub::new();
+        stub.set_var("TMUX_STUB_CAPTURE_OUTPUT", "range content\n");
+        let server = server_default();
+        let result = capture_pane_with(&server, None, Some(0), Some(3)).await;
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(first_text(&result), "range content\n");
     }
 
     #[tokio::test]

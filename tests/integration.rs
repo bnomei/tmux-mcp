@@ -267,6 +267,114 @@ async fn test_leading_dash_names_are_not_parsed_as_flags() {
 }
 
 #[tokio::test]
+async fn test_capture_pane_strict_mode_contract() {
+    if !should_run_integration_tests() {
+        eprintln!("Skipping integration test (set TMUX_MCP_INTEGRATION=1)");
+        return;
+    }
+
+    use tmux_mcp_rs::errors::Error;
+    use tmux_mcp_rs::tmux;
+
+    let mut fixture = TmuxFixture::new();
+    let session_name = unique_session_name("capture-contract");
+    fixture.track_session(&session_name);
+
+    let socket = fixture.socket();
+    let socket_opt = Some(socket);
+
+    let session = tmux::create_session(&session_name, socket_opt)
+        .await
+        .expect("create session");
+    let window = tmux::list_windows(&session.id, socket_opt)
+        .await
+        .expect("list windows")
+        .first()
+        .expect("window")
+        .clone();
+    let pane_id = tmux::list_panes(&window.id, socket_opt)
+        .await
+        .expect("list panes")
+        .first()
+        .expect("pane")
+        .id
+        .clone();
+
+    // Fill some scrollback so history is non-empty.
+    tmux::send_keys(
+        &pane_id,
+        "for i in $(seq 1 40); do echo \"H$i\"; done",
+        false,
+        socket_opt,
+    )
+    .await
+    .expect("seed history");
+    // Seed then flush the command so subsequent captures settle.
+    tmux::send_keys(&pane_id, "Enter", false, socket_opt)
+        .await
+        .expect("submit");
+
+    let _ = wait_for_pane_output(&pane_id, "H40", Duration::from_secs(5), socket).await;
+
+    // Accepted: lines alone (budget mode).
+    let budget = tmux::capture_pane(&pane_id, Some(3), false, None, None, false, socket_opt)
+        .await
+        .expect("budget mode capture");
+    assert!(
+        budget.contains("H40"),
+        "budget capture should include the screen"
+    );
+
+    // Accepted: paired start+end (range mode) with negative history anchors.
+    let history = tmux::capture_pane(
+        &pane_id,
+        None,
+        false,
+        Some(-40),
+        Some(-1),
+        false,
+        socket_opt,
+    )
+    .await
+    .expect("range mode capture");
+    assert!(
+        history.contains("H1"),
+        "range from -40 to -1 must include the oldest history line"
+    );
+
+    // Accepted: bare call -> default budget.
+    let bare = tmux::capture_pane(&pane_id, None, false, None, None, false, socket_opt)
+        .await
+        .expect("bare capture");
+    assert!(bare.contains("H1"), "default budget covers seeded history");
+
+    // Rejected: lines mixed with start, lines mixed with end, lone start, lone end.
+    for (lines, start, end) in [
+        (Some(3u32), Some(-3), None),
+        (Some(3u32), None, Some(-1)),
+        (None, Some(-3), None),
+        (None, None, Some(-1)),
+    ] {
+        let err = tmux::capture_pane(&pane_id, lines, false, start, end, false, socket_opt)
+            .await
+            .expect_err("mixed capture must be rejected");
+        match err {
+            Error::InvalidArgument { message } => {
+                assert!(
+                    message.contains("cannot be combined") || message.contains("requires"),
+                    "unexpected rejection message: {message}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    tmux::kill_session(&session.id, socket_opt)
+        .await
+        .expect("kill session");
+}
+
+#[tokio::test]
 async fn test_paste_text_delivers_content_and_cleans_buffer() {
     if !should_run_integration_tests() {
         return;
