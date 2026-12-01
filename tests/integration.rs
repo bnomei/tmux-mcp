@@ -1378,3 +1378,94 @@ async fn test_workflow_id_first_targeting() {
         .await
         .expect("kill session");
 }
+
+/// tmux negative capture offsets are history-relative, not screen-bottom
+/// relative (`man tmux`: "zero is the first line of the visible pane and
+/// negative numbers are lines in the history"). An explicit negative `end`
+/// such as `-1` therefore never includes the live screen; omitting `end`
+/// (or using `lines`) captures through the screen bottom. Pin both behaviors
+/// on a never-scrolled pane so tmux semantic changes surface immediately.
+#[tokio::test]
+async fn test_capture_pane_tail_semantics_on_never_scrolled_pane() {
+    if !should_run_integration_tests() {
+        return;
+    }
+
+    let mut fixture = TmuxFixture::new();
+    let session_name = unique_session_name("capture-tail-test");
+    fixture.track_session(&session_name);
+
+    use tmux_mcp_rs::tmux;
+
+    let socket = fixture.socket();
+    let socket_opt = Some(socket);
+
+    let session = tmux::create_session(&session_name, socket_opt)
+        .await
+        .expect("create session");
+    let windows = tmux::list_windows(&session.id, socket_opt)
+        .await
+        .expect("list windows");
+    let panes = tmux::list_panes(&windows[0].id, socket_opt)
+        .await
+        .expect("list panes");
+    let pane_id = panes[0].id.clone();
+
+    // Print a marker without filling the screen, so the pane never scrolls,
+    // the history stays empty, and the marker exists only on the visible
+    // screen.
+    tmux::send_keys(
+        &pane_id,
+        "echo capture-tail-visible-marker",
+        false,
+        socket_opt,
+    )
+    .await
+    .expect("send marker command");
+    tmux::send_keys(&pane_id, "Enter", false, socket_opt)
+        .await
+        .expect("send enter");
+
+    wait_for_pane_output(
+        &pane_id,
+        "capture-tail-visible-marker",
+        Duration::from_secs(5),
+        socket,
+    )
+    .await;
+
+    // Tail read with an omitted `end` reaches the visible screen.
+    let content = tmux::capture_pane(&pane_id, None, false, Some(-20), None, false, socket_opt)
+        .await
+        .expect("capture pane with omitted end");
+    assert!(
+        content.contains("capture-tail-visible-marker"),
+        "capture with omitted end should include the visible screen: {content}"
+    );
+
+    // Explicit negative `end` is history-relative and must not reach the echo
+    // output on the visible screen. On never-scrolled panes tmux may still
+    // surface a top screen line (e.g. the echoed command), so match the bare
+    // output line exactly instead of using a substring.
+    let content = tmux::capture_pane(
+        &pane_id,
+        None,
+        false,
+        Some(-20),
+        Some(-1),
+        false,
+        socket_opt,
+    )
+    .await
+    .expect("capture pane with explicit negative end");
+    assert!(
+        !content
+            .lines()
+            .any(|line| line.trim() == "capture-tail-visible-marker"),
+        "capture with end=-1 should not include the echo output line: {content}"
+    );
+
+    tmux::kill_session(&session.id, socket_opt)
+        .await
+        .expect("kill session");
+}
