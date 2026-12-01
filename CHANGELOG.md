@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Documented `capture-pane` `start`/`end` semantics: negative offsets are
+  history-relative per tmux ("zero is the first line of the visible pane and
+  negative numbers are lines in the history"), so an explicit negative `end`
+  such as `-1` excludes the live screen. The tool docs now steer tail reads to
+  `lines` or an omitted `end`.
+- Added an integration test pinning tail-capture semantics on a
+  never-scrolled pane.
+
 ## [0.6.0] - 2026-07-11
 
 ### Added

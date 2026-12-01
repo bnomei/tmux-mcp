@@ -331,9 +331,15 @@ pub struct CapturePaneInput {
     pub lines: Option<u32>,
     /// Keep SGR/escape sequences when true.
     pub colors: Option<bool>,
-    /// Start line offset (negative counts from the bottom).
+    /// Start line offset (tmux semantics: 0 is the first visible pane line;
+    /// negative values are lines in the history above the visible pane).
+    /// Prefer `lines` for "last N lines including the live screen".
     pub start: Option<i32>,
-    /// End line offset (negative counts from the bottom).
+    /// End line offset (tmux semantics: 0 is the first visible pane line;
+    /// negative values are lines in the history above the visible pane).
+    /// `-1` is therefore the last HISTORY line, not the screen bottom: an
+    /// explicit negative `end` never includes the live screen. Omit `end`
+    /// to capture through the screen bottom.
     pub end: Option<i32>,
     /// Join soft-wrapped lines when true.
     pub join: Option<bool>,
