@@ -34,7 +34,7 @@ Use it when an agent needs a real TTY, long-running commands, parallel panes, re
 ## What the server provides
 
 - Session, window, pane, client, and buffer tools with structured inputs and outputs.
-- `execute-command` and `get-command-result` for shell commands with command IDs, resource URIs, status, output, and side-channel exit-code tracking (optional `waitMs`; prefer resource subscribe for completion).
+- `execute-command` and `get-command-result` for shell commands with command IDs, resource URIs, status, output, and side-channel exit-code tracking (optional `waitMs`; prefer resource subscribe for completion). `execute-command` also accepts `commandFile` to run a script file instead of inline text, and `cancel-command` dequeues or interrupts a tracked command.
 - Pane, window, session, client, server, and tracked-command resources for lightweight state checks without re-running tools.
 - Optional raw input tools for interactive programs, prompts, REPLs, and TUIs.
 - Runtime policy controls for tool filtering, command filtering, socket/session/pane scoping, and coarse operation groups.
@@ -325,7 +325,7 @@ streaming_threshold_bytes = 262144
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `security.enabled` | boolean | `true` | Enables policy checks. Set to `false` only when you want to bypass every policy check. |
-| `security.allow_execute_command` | boolean | `true` | Allows `execute-command` and `get-command-result`. |
+| `security.allow_execute_command` | boolean | `true` | Allows `execute-command`, `get-command-result`, and `cancel-command`. |
 | `security.allow_raw_mode` | boolean | `true` | Allows `execute-command` with `rawMode=true`, which sends the command without tracking markers. |
 | `security.allow_send_keys` | boolean | `true` | Allows raw input tools: `send-keys`, `send-hex`, `paste-text`, and special-key helpers. |
 | `security.allow_kill` | boolean | `true` | Allows `kill-session`, `kill-window`, `kill-pane`, and `detach-client`. |
@@ -450,7 +450,7 @@ Tool availability depends on Cargo features and runtime policy. Runtime-denied t
 | `@read` | `socket-for-path`, list/find tools, `capture-pane`, buffer read/search tools, and `get-command-result`. |
 | `@socket` | `socket-for-path`. |
 | `@list` | `list-sessions`, `find-session`, `list-windows`, `list-panes`, `list-clients`, `list-buffers`, `get-current-session`. |
-| `@execute` | `execute-command`, `get-command-result`. |
+| `@execute` | `execute-command`, `get-command-result`, `cancel-command`. |
 | `@capture` | `capture-pane`. |
 | `@buffer-read` | `list-buffers`, `show-buffer`, `search-buffer`, `subsearch-buffer`. |
 | `@buffer-write` | `save-buffer`, `load-buffer`, `delete-buffer`, `set-buffer`, `append-buffer`, `rename-buffer`. |
@@ -471,7 +471,7 @@ Tool availability depends on Cargo features and runtime policy. Runtime-denied t
 | Session management | `list-sessions`, `find-session`, `create-session`, `kill-session`, `get-current-session`, `rename-session`. |
 | Window management | `list-windows`, `create-window`, `kill-window`, `rename-window`, `move-window`, `select-window`, `select-layout`, `set-synchronize-panes`. |
 | Pane management | `list-panes`, `split-pane`, `kill-pane`, `rename-pane`, `capture-pane`, `select-pane`, `resize-pane`, `zoom-pane`, `join-pane`, `break-pane`, `swap-pane`. |
-| Command execution | `execute-command` returns `commandId` + `resourceUri`; prefer `resources/subscribe` then read on `resources/updated`, or `get-command-result` with `waitMs`. |
+| Command execution | `execute-command` returns `commandId` + `resourceUri`; prefer `resources/subscribe` then read on `resources/updated`, or `get-command-result` with `waitMs`. `cancel-command` dequeues a queued command or SIGINTs a running one. |
 | Client management | `list-clients`, `detach-client`. |
 | Buffer inspection | `list-buffers`, `show-buffer`, `search-buffer`, `subsearch-buffer`. |
 | Buffer mutation | `save-buffer`, `load-buffer`, `delete-buffer`, `set-buffer`, `append-buffer`, `rename-buffer`. |
@@ -479,7 +479,7 @@ Tool availability depends on Cargo features and runtime policy. Runtime-denied t
 
 Prefer `execute-command` with resource subscribe/read (or `get-command-result` + `waitMs`) for non-interactive commands. Tracked commands queue per pane. Use `capture-pane` for live progress only; do not treat pane DONE markers as authoritative. Use raw input tools only for prompts, REPLs, editors, pagers, and TUIs—and not while a tracked command is running on that pane.
 
-Tracked command snapshots use `schemaVersion: 1` and currently move through `queued`, `running`, then `completed`, `failed`, or `tracking_error`. The schema also reserves `cancelled`, but the current tracker does not emit it. Normal tracked commands reject embedded newlines, unquoted shell comment markers (`#`), and unquoted background operators (`&`) because those forms can bypass the tracking epilogue. Set `rawMode=true` or `noEnter=true` only when you intentionally want to disable side-channel completion tracking; those records remain `running`.
+Tracked command snapshots use `schemaVersion: 1` and move through `queued`, `running`, then `completed`, `failed`, `cancelled`, or `tracking_error`. `cancel-command` commits `cancelled`: queued commands are dequeued, and running commands receive SIGINT (`C-c`). Because an interactive shell aborts the whole wrapped command line on SIGINT, the tracker commits the cancelled state itself and wakes the side channel instead of waiting for an epilogue that may never run. Normal tracked commands reject embedded newlines, unquoted shell comment markers (`#`), and unquoted background operators (`&`) because those forms can bypass the tracking epilogue; when inline text is too restrictive, pass `commandFile` (a script file up to 1 MiB) instead of `command`—the script content goes through the same command-filter checks and runs via `bash -- <path>`. Set `rawMode=true` or `noEnter=true` only when you intentionally want to disable side-channel completion tracking; those records remain `running`. Captured `output` is presentation-only: for commands with little output it can include the typed echo of the wrapped command line, marker text included.
 
 `show-buffer` reads at most 65,536 bytes by default. `search-buffer` defaults to 40 context bytes, 50 matches, and 65,536 scanned bytes per buffer; it returns byte offsets and resume cursors when results are truncated. Literal and regex search are always available. Fuzzy matching and similarity scores require the `rapidfuzz` Cargo feature, which is enabled by default.
 

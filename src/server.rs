@@ -108,7 +108,7 @@ impl Annotated {
     }
 }
 
-use crate::commands::{CommandEventKind, CommandTracker};
+use crate::commands::{CancelOutcome, CommandEventKind, CommandTracker};
 use crate::security::{SearchConfig, SecurityPolicy};
 use crate::tmux;
 use crate::types::{
@@ -481,6 +481,16 @@ pub struct GetCommandResultInput {
     /// Block until terminal or timeout; timeout does not change command status.
     #[serde(rename = "waitMs")]
     pub wait_ms: Option<u64>,
+    /// Per-call tmux socket path. Prefer a unique per-agent socket for isolation.
+    pub socket: Option<String>,
+}
+
+/// `cancel-command`: dequeue a queued command or interrupt a running one.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CancelCommandInput {
+    /// Command id returned by `execute-command`.
+    #[serde(rename = "commandId")]
+    pub command_id: String,
     /// Per-call tmux socket path. Prefer a unique per-agent socket for isolation.
     pub socket: Option<String>,
 }
@@ -2305,6 +2315,93 @@ impl TmuxMcpServer {
             Ok(structured_error_output(&result))
         } else {
             Ok(structured_output(&result))
+        }
+    }
+
+    #[tool(
+        name = "cancel-command",
+        description = "Cancel a tracked command. Queued commands are dequeued and marked cancelled. Running commands receive SIGINT (C-c) and are committed as cancelled immediately: the interactive shell may abort the wrapped line's side-channel epilogue, so its exit code is not authoritative for a cancelled command. Returns the command snapshot after the cancel request.",
+        annotations(open_world_hint = true),
+        output_schema = rmcp::handler::server::common::schema_for_type::<GetCommandResultOutput>()
+    )]
+    async fn cancel_command(
+        &self,
+        input: Parameters<CancelCommandInput>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.policy.check_tool("cancel-command") {
+            return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
+        }
+        let requested_override = input.0.socket.as_deref().filter(|s| !s.is_empty());
+        let socket = tmux::resolve_socket(requested_override);
+        if let Err(e) = self.policy.check_socket(socket.as_deref()) {
+            return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
+        }
+        let Some(cmd) = self.tracker.get_command(&input.0.command_id).await else {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "Command not found: {}",
+                input.0.command_id
+            ))]));
+        };
+        let recorded = cmd.socket.as_deref();
+        match (requested_override, recorded) {
+            (Some(requested), Some(recorded)) if requested != recorded => {
+                return Ok(CallToolResult::error(vec![Content::text(format!(
+                    "Socket override does not match recorded socket for command {}",
+                    input.0.command_id
+                ))]));
+            }
+            (Some(_), None) => {
+                return Ok(CallToolResult::error(vec![Content::text(format!(
+                    "Socket override is not allowed for command {}",
+                    input.0.command_id
+                ))]));
+            }
+            (None, Some(recorded)) if socket.as_deref() != Some(recorded) => {
+                return Ok(CallToolResult::error(vec![Content::text(format!(
+                    "Socket does not match recorded socket for command {}",
+                    input.0.command_id
+                ))]));
+            }
+            _ => {}
+        }
+        if let Err(e) = self.policy.check_pane(&cmd.pane_id) {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "Access denied: {e}"
+            ))]));
+        }
+        if let Err(e) = self
+            .enforce_session_for_pane(&cmd.pane_id, socket.as_deref())
+            .await
+        {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "Access denied: {e}"
+            ))]));
+        }
+
+        match self.tracker.cancel_command(&input.0.command_id).await {
+            Ok(Some(CancelOutcome::Dequeued | CancelOutcome::Interrupted)) => {
+                let cmd = self
+                    .tracker
+                    .get_command(&input.0.command_id)
+                    .await
+                    .unwrap_or(cmd);
+                let result = CommandSnapshot::from_execution(&cmd, None);
+                Ok(structured_output(&result))
+            }
+            Ok(Some(CancelOutcome::AlreadyTerminal)) => {
+                Ok(CallToolResult::error(vec![Content::text(format!(
+                    "Command {} is already terminal ({})",
+                    input.0.command_id,
+                    cmd.status.as_str()
+                ))]))
+            }
+            Ok(None) => Ok(CallToolResult::error(vec![Content::text(format!(
+                "Command not found: {}",
+                input.0.command_id
+            ))])),
+            Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
+                "Error cancelling command: {e}"
+            ))])),
         }
     }
 
@@ -4878,6 +4975,99 @@ mod tests {
             .expect("execute");
         assert_eq!(result.is_error, Some(true));
         assert!(first_text(&result).contains("rejected by policy"));
+    }
+
+    #[tokio::test]
+    async fn cancel_command_not_found() {
+        let _stub = TmuxStub::new();
+        let server = server_default();
+        let result = server
+            .cancel_command(Parameters(CancelCommandInput {
+                command_id: "missing-id".into(),
+                socket: None,
+            }))
+            .await
+            .expect("cancel");
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("Command not found"));
+    }
+
+    #[tokio::test]
+    async fn cancel_command_denied_by_policy() {
+        let _stub = TmuxStub::new();
+        let server = server_with_policy("[security]\nallow_execute_command = false\n");
+        let result = server
+            .cancel_command(Parameters(CancelCommandInput {
+                command_id: "any".into(),
+                socket: None,
+            }))
+            .await
+            .expect("cancel");
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("not allowed"));
+    }
+
+    #[tokio::test]
+    async fn cancel_command_queued_snapshot_is_cancelled() {
+        let mut stub = TmuxStub::new();
+        stub.set_var("TMUX_STUB_WAIT_FOR_SLEEP_SECS", "3");
+        let server = server_default();
+
+        server
+            .execute_command(Parameters(ExecuteCommandInput {
+                pane_id: "%1".into(),
+                command: Some("sleep 3".into()),
+                command_file: None,
+                raw_mode: None,
+                no_enter: None,
+                delay_ms: None,
+                wait_ms: None,
+                socket: None,
+            }))
+            .await
+            .expect("first execute");
+        server
+            .execute_command(Parameters(ExecuteCommandInput {
+                pane_id: "%1".into(),
+                command: Some("echo later".into()),
+                command_file: None,
+                raw_mode: None,
+                no_enter: None,
+                delay_ms: None,
+                wait_ms: None,
+                socket: None,
+            }))
+            .await
+            .expect("second execute");
+
+        let mut queued_id = None;
+        for id in server.tracker.get_active_ids().await {
+            if let Some(cmd) = server.tracker.get_command(&id).await {
+                if cmd.status == CommandStatus::Queued {
+                    queued_id = Some(id);
+                }
+            }
+        }
+        let queued_id = queued_id.expect("a queued command exists");
+
+        let result = server
+            .cancel_command(Parameters(CancelCommandInput {
+                command_id: queued_id.clone(),
+                socket: None,
+            }))
+            .await
+            .expect("cancel");
+        assert_eq!(result.is_error, Some(false));
+        let cancelled = server
+            .tracker
+            .get_command(&queued_id)
+            .await
+            .expect("record");
+        assert_eq!(cancelled.status, CommandStatus::Cancelled);
+        assert_eq!(
+            cancelled.reason.as_deref(),
+            Some("cancelled by client before launch")
+        );
     }
 
     #[tokio::test]

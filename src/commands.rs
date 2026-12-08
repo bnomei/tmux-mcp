@@ -83,6 +83,17 @@ pub enum CommandEventKind {
     Evicted,
 }
 
+/// Outcome of a `cancel_command` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Command was still queued; it has been dequeued and marked `cancelled`.
+    Dequeued,
+    /// Command was running (or already launching); SIGINT (`C-c`) was sent to the pane.
+    Interrupted,
+    /// Command was already terminal; nothing was sent or changed.
+    AlreadyTerminal,
+}
+
 /// Capture, retention, and deadline budgets for tracked commands (`[tracking]` in config.toml).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -494,6 +505,107 @@ impl CommandTracker {
         }
     }
 
+    /// Cancel a tracked command.
+    ///
+    /// Queued commands are dequeued and committed as [`CommandStatus::Cancelled`].
+    /// Running commands receive SIGINT (`send-keys C-c`) and are likewise committed
+    /// as `Cancelled` right away: an interactive shell aborts the whole wrapped
+    /// command line on SIGINT, so the side-channel epilogue may never run and its
+    /// exit code is not authoritative for a cancelled command. Committing the
+    /// terminal state here (and waking the side-channel watcher via the per-command
+    /// exit buffer + wait-for channel) releases the pane queue immediately instead
+    /// of hanging until the tracking deadline.
+    ///
+    /// Known race: if the SIGINT lands before the shell has read the wrapped
+    /// command line, the real command may keep running untracked while the queue
+    /// advances past it.
+    ///
+    /// Returns `Ok(None)` when the command id is unknown.
+    pub async fn cancel_command(&self, command_id: &str) -> Result<Option<CancelOutcome>> {
+        let snapshot = {
+            let commands = self.active_commands.read().await;
+            commands.get(command_id).cloned()
+        };
+        let Some(exec) = snapshot else {
+            return Ok(None);
+        };
+
+        match exec.status {
+            CommandStatus::Queued => {
+                let key = Self::pane_key(&exec.pane_id, exec.socket.as_deref());
+                let removed = {
+                    let mut queues = self.pane_queues.write().await;
+                    match queues.get_mut(&key) {
+                        Some(queue) => {
+                            let before = queue.len();
+                            queue.retain(|launch| launch.command_id != command_id);
+                            queue.len() < before
+                        }
+                        // Queue entry vanished: the advancer popped this launch
+                        // between our status read and the write lock.
+                        None => false,
+                    }
+                };
+                if !removed {
+                    // The command is effectively launching. Sending SIGINT now
+                    // could land before the shell reads the wrapped line, so only
+                    // commit the terminal state; `run_tracked_launch` observes it
+                    // and skips dispatch.
+                    self.mark_cancelled(&exec, "cancelled by client while launching")
+                        .await;
+                    return Ok(Some(CancelOutcome::Interrupted));
+                }
+                self.mark_cancelled(&exec, "cancelled by client before launch")
+                    .await;
+                Ok(Some(CancelOutcome::Dequeued))
+            }
+            CommandStatus::Running => {
+                tmux::send_keys(&exec.pane_id, "C-c", false, exec.socket.as_deref()).await?;
+                self.mark_cancelled(&exec, "cancelled by client (SIGINT sent)")
+                    .await;
+                Ok(Some(CancelOutcome::Interrupted))
+            }
+            _ => Ok(Some(CancelOutcome::AlreadyTerminal)),
+        }
+    }
+
+    /// Commit `Cancelled` for a live record and wake its side-channel watcher.
+    ///
+    /// The watcher blocks in `wait-for` on the per-command channel; signalling it
+    /// (with a placeholder exit buffer) lets it observe the terminal record, skip
+    /// its own commit, and advance the pane queue immediately. Without this, a
+    /// cancelled command whose epilogue never runs would hold the queue until the
+    /// tracking deadline. Best-effort: failures only delay queue advancement.
+    async fn mark_cancelled(&self, exec: &CommandExecution, reason: &str) {
+        let terminal_snapshot = {
+            let mut commands = self.active_commands.write().await;
+            commands.get_mut(&exec.id).and_then(|stored| {
+                if stored.status.is_terminal() {
+                    return None;
+                }
+                stored.status = CommandStatus::Cancelled;
+                stored.reason = Some(reason.to_string());
+                stored.completed_at = Some(Instant::now());
+                Some(stored.clone())
+            })
+        };
+        let Some(stored) = terminal_snapshot else {
+            return;
+        };
+        self.emit(CommandEventKind::Terminal, &stored);
+
+        let secret = self.secrets.read().await.get(&exec.id).cloned();
+        if let Some(secret) = secret {
+            let socket = exec.socket.as_deref();
+            let _ = tmux::set_buffer(&tmux::exit_code_buffer_name(&secret), "130", socket).await;
+            let _ = tmux::execute_tmux_with_socket(
+                &["wait-for", "-S", &tmux::wait_signal_name(&secret)],
+                socket,
+            )
+            .await;
+        }
+    }
+
     /// Snapshot a tracked command without side effects beyond memory read.
     pub async fn get_command(&self, id: &str) -> Option<CommandExecution> {
         let commands = self.active_commands.read().await;
@@ -660,23 +772,45 @@ async fn run_tracked_launch(
 
     let running_snapshot = {
         let mut commands = active_commands.write().await;
-        if let Some(exec) = commands.get_mut(&command_id) {
-            exec.status = CommandStatus::Running;
-            exec.started_at = Instant::now();
-            Some(exec.clone())
-        } else {
-            None
+        match commands.get_mut(&command_id) {
+            Some(exec) if !exec.status.is_terminal() => {
+                exec.status = CommandStatus::Running;
+                exec.started_at = Instant::now();
+                Some(exec.clone())
+            }
+            // Cancelled between queue pop and launch (or record already gone):
+            // do not dispatch—the pane must never see a cancelled command.
+            _ => None,
         }
     };
-    if let Some(exec) = running_snapshot {
-        let _ = events.send(CommandEvent {
-            command_id: exec.id.clone(),
-            resource_uri: command_resource_uri(&exec.id),
-            kind: CommandEventKind::Updated,
-            status: exec.status,
+    let Some(exec) = running_snapshot else {
+        // Release the pane slot and advance the queue without dispatching.
+        let cleanup_socket = socket.clone();
+        let cleanup_secret = secret.clone();
+        tokio::spawn(async move {
+            let _ = tmux::delete_exit_code_buffer(&cleanup_secret, cleanup_socket.as_deref()).await;
         });
-        notify.notify_waiters();
-    }
+        spawn_advance_queue(
+            active_commands,
+            secrets,
+            pane_queues,
+            pane_running,
+            events,
+            notify,
+            tracking,
+            shell_type,
+            pane_id,
+            socket,
+        );
+        return Ok(());
+    };
+    let _ = events.send(CommandEvent {
+        command_id: exec.id.clone(),
+        resource_uri: command_resource_uri(&exec.id),
+        kind: CommandEventKind::Updated,
+        status: exec.status,
+    });
+    notify.notify_waiters();
 
     if let Err(e) = dispatch_keys_free(&pane_id, &wrapped, delay_ms, socket.as_deref()).await {
         {
@@ -1789,6 +1923,131 @@ mod tests {
                 .is_some_and(|reason| reason.contains("failed to send command to pane")),
             "unexpected failure reason: {:?}",
             failed.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_command_unknown_id_returns_none() {
+        let _stub = TmuxStub::new();
+        let tracker = CommandTracker::new(ShellType::Bash);
+        let outcome = tracker.cancel_command("missing-id").await.expect("cancel");
+        assert!(outcome.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_command_queued_marks_cancelled() {
+        let mut stub = TmuxStub::new();
+        stub.set_var("TMUX_STUB_WAIT_FOR_SLEEP_SECS", "3");
+        let tracker = CommandTracker::new(ShellType::Bash);
+
+        let first = tracker
+            .execute_command("%1", "sleep 3", false, false, None, None)
+            .await
+            .expect("first execute");
+        let second = tracker
+            .execute_command("%1", "echo later", false, false, None, None)
+            .await
+            .expect("second execute");
+
+        let queued = tracker.get_command(&second).await.expect("record");
+        assert_eq!(queued.status, CommandStatus::Queued);
+
+        // Keep the cancel path's own wake-up signal instant; the first command's
+        // watcher is already parked in its 3s wait-for sleep.
+        stub.set_var("TMUX_STUB_WAIT_FOR_SLEEP_SECS", "0");
+
+        let outcome = tracker
+            .cancel_command(&second)
+            .await
+            .expect("cancel")
+            .expect("found");
+        assert_eq!(outcome, CancelOutcome::Dequeued);
+
+        let cancelled = tracker.get_command(&second).await.expect("record");
+        assert_eq!(cancelled.status, CommandStatus::Cancelled);
+        assert_eq!(
+            cancelled.reason.as_deref(),
+            Some("cancelled by client before launch")
+        );
+
+        // The interrupted pane queue must not strand the running command.
+        let (cmd, timed_out) = tracker
+            .wait_for(&first, 10_000)
+            .await
+            .expect("wait")
+            .expect("found");
+        assert!(!timed_out);
+        assert_eq!(cmd.status, CommandStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn cancel_command_terminal_returns_already_terminal() {
+        let _stub = TmuxStub::new();
+        let tracker = CommandTracker::new(ShellType::Bash);
+        let id = tracker
+            .execute_command("%1", "true", false, false, None, None)
+            .await
+            .expect("execute");
+        let (cmd, _) = tracker
+            .wait_for(&id, 5_000)
+            .await
+            .expect("wait")
+            .expect("found");
+        assert_eq!(cmd.status, CommandStatus::Completed);
+
+        let outcome = tracker
+            .cancel_command(&id)
+            .await
+            .expect("cancel")
+            .expect("found");
+        assert_eq!(outcome, CancelOutcome::AlreadyTerminal);
+    }
+
+    #[tokio::test]
+    async fn cancel_command_running_sends_sigint() {
+        let mut stub = TmuxStub::new();
+        let log = std::env::temp_dir().join(format!("tmux-stub-send-keys-{}.log", Uuid::new_v4()));
+        stub.set_var("TMUX_STUB_SEND_KEYS_LOG", &log);
+        stub.set_var("TMUX_STUB_WAIT_FOR_SLEEP_SECS", "30");
+        let tracker = CommandTracker::new(ShellType::Bash);
+        let id = tracker
+            .execute_command("%1", "sleep 30", false, false, None, None)
+            .await
+            .expect("execute");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = tracker.get_command(&id).await.map(|cmd| cmd.status);
+            if status == Some(CommandStatus::Running) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "command did not reach running");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The 30s stub sleep keeps the watcher parked; cancel's own wait-for -S
+        // wake-up signal must not block on it.
+        stub.set_var("TMUX_STUB_WAIT_FOR_SLEEP_SECS", "0");
+
+        let outcome = tracker
+            .cancel_command(&id)
+            .await
+            .expect("cancel")
+            .expect("found");
+        assert_eq!(outcome, CancelOutcome::Interrupted);
+
+        let log_contents = std::fs::read_to_string(&log).expect("send-keys log");
+        assert!(
+            log_contents.contains("C-c"),
+            "expected C-c in send-keys log: {log_contents}"
+        );
+        let _ = std::fs::remove_file(&log);
+
+        let cancelled = tracker.get_command(&id).await.expect("record");
+        assert_eq!(cancelled.status, CommandStatus::Cancelled);
+        assert_eq!(
+            cancelled.reason.as_deref(),
+            Some("cancelled by client (SIGINT sent)")
         );
     }
 
