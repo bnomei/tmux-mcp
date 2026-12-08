@@ -187,6 +187,66 @@ fn structured_error_output<T: Serialize>(value: &T) -> CallToolResult {
     }
 }
 
+/// Upper bound for `commandFile` payloads (1 MiB), bounding read memory and send time.
+const MAX_COMMAND_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Resolve the effective shell text for `execute-command` from inline `command`
+/// or a `commandFile` script. File payloads run via `bash -- <path>` so multi-line
+/// scripts never pass through the single-line tracker wrapper; the content itself
+/// must pass the same command filter as inline commands.
+async fn resolve_command_payload(
+    policy: &SecurityPolicy,
+    input: &ExecuteCommandInput,
+) -> std::result::Result<String, String> {
+    match (&input.command, &input.command_file) {
+        (Some(_), Some(_)) => {
+            Err("execute-command: 'command' and 'commandFile' are mutually exclusive".to_string())
+        }
+        (None, None) => Err(
+            "execute-command: exactly one of 'command' or 'commandFile' must be set".to_string(),
+        ),
+        (Some(command), None) => Ok(command.clone()),
+        (None, Some(path)) => {
+            if input.raw_mode.unwrap_or(false) || input.no_enter.unwrap_or(false) {
+                return Err(
+                    "execute-command: 'commandFile' requires tracked mode (no rawMode/noEnter)"
+                        .to_string(),
+                );
+            }
+            let canonical = tokio::fs::canonicalize(path).await.map_err(|e| {
+                format!("execute-command: cannot resolve commandFile '{path}': {e}")
+            })?;
+            let metadata = tokio::fs::metadata(&canonical)
+                .await
+                .map_err(|e| format!("execute-command: cannot stat commandFile '{path}': {e}"))?;
+            if !metadata.is_file() {
+                return Err(format!(
+                    "execute-command: commandFile '{path}' is not a regular file"
+                ));
+            }
+            if metadata.len() > MAX_COMMAND_FILE_BYTES {
+                return Err(format!(
+                    "execute-command: commandFile '{path}' exceeds {MAX_COMMAND_FILE_BYTES} bytes"
+                ));
+            }
+            let bytes = tokio::fs::read(&canonical)
+                .await
+                .map_err(|e| format!("execute-command: cannot read commandFile '{path}': {e}"))?;
+            let script = String::from_utf8(bytes)
+                .map_err(|_| format!("execute-command: commandFile '{path}' is not valid UTF-8"))?;
+            if script.trim().is_empty() {
+                return Err(format!("execute-command: commandFile '{path}' is empty"));
+            }
+            policy
+                .check_command(&script)
+                .map_err(|e| format!("execute-command: commandFile rejected by policy: {e}"))?;
+            let canonical_str = canonical.to_string_lossy().into_owned();
+            let quoted = tmux::shell_single_quote(&canonical_str);
+            Ok(format!("bash -- {quoted}"))
+        }
+    }
+}
+
 fn truncate_command_label(command: &str) -> String {
     let mut chars = command.chars();
     let label: String = chars.by_ref().take(30).collect();
@@ -380,14 +440,22 @@ pub struct SplitPaneInput {
 ///
 /// Tracked mode (default) queues per pane, wraps with a private exit-code side
 /// channel, and rejects unquoted `#`, `&`, and embedded newlines. Prefer
-/// resources/subscribe on the returned URI over tight poll loops.
+/// resources/subscribe on the returned URI over tight poll loops. Multi-line
+/// payloads (heredocs, commit messages) belong in `commandFile`, which is
+/// executed with `bash` so the tracker wrapper stays intact.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExecuteCommandInput {
     /// Pane target id (`%N`).
     #[serde(rename = "paneId")]
     pub pane_id: String,
     /// Shell text to inject. Tracked mode forbids unquoted `#`, `&`, and newlines.
-    pub command: String,
+    /// Mutually exclusive with `commandFile`; exactly one of the two must be set.
+    pub command: Option<String>,
+    /// Path to a UTF-8 script file executed with `bash` instead of inline `command`.
+    /// Tracked mode only (no rawMode/noEnter). The file content must pass the same
+    /// command filter as inline commands. Mutually exclusive with `command`.
+    #[serde(rename = "commandFile")]
+    pub command_file: Option<String>,
     /// Skip side-channel tracking wrappers (raw send; no authoritative exit code).
     #[serde(rename = "rawMode")]
     pub raw_mode: Option<bool>,
@@ -2087,14 +2155,18 @@ impl TmuxMcpServer {
                 return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
             }
         }
-        if let Err(e) = self.policy.check_command(&input.0.command) {
+        let command = match resolve_command_payload(&self.policy, &input.0).await {
+            Ok(command) => command,
+            Err(message) => return Ok(CallToolResult::error(vec![Content::text(message)])),
+        };
+        if let Err(e) = self.policy.check_command(&command) {
             return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
         }
         match self
             .tracker
             .execute_command(
                 &input.0.pane_id,
-                &input.0.command,
+                &command,
                 raw_mode,
                 input.0.no_enter.unwrap_or(false),
                 input.0.delay_ms,
@@ -4575,7 +4647,8 @@ mod tests {
         let server = server_with_policy("[security]\nallow_raw_mode = false\n");
         let input = Parameters(ExecuteCommandInput {
             pane_id: "%1".into(),
-            command: "echo hi".into(),
+            command: Some("echo hi".into()),
+            command_file: None,
             raw_mode: Some(true),
             no_enter: None,
             delay_ms: None,
@@ -4674,6 +4747,137 @@ mod tests {
 
         assert_eq!(result.is_error, Some(true));
         assert!(first_text(&result).contains("send-cancel"));
+    }
+
+    #[tokio::test]
+    async fn execute_command_requires_exactly_one_payload() {
+        let _stub = TmuxStub::new();
+        let server = server_default();
+
+        let neither = server
+            .execute_command(Parameters(ExecuteCommandInput {
+                pane_id: "%1".into(),
+                command: None,
+                command_file: None,
+                raw_mode: None,
+                no_enter: None,
+                delay_ms: None,
+                wait_ms: None,
+                socket: None,
+            }))
+            .await
+            .expect("execute");
+        assert_eq!(neither.is_error, Some(true));
+        assert!(first_text(&neither).contains("exactly one"));
+
+        let both = server
+            .execute_command(Parameters(ExecuteCommandInput {
+                pane_id: "%1".into(),
+                command: Some("echo hi".into()),
+                command_file: Some("/tmp/payload.sh".into()),
+                raw_mode: None,
+                no_enter: None,
+                delay_ms: None,
+                wait_ms: None,
+                socket: None,
+            }))
+            .await
+            .expect("execute");
+        assert_eq!(both.is_error, Some(true));
+        assert!(first_text(&both).contains("mutually exclusive"));
+    }
+
+    #[tokio::test]
+    async fn execute_command_command_file_multiline_accepted() {
+        let _stub = TmuxStub::new();
+        let server = server_default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("payload.sh");
+        std::fs::write(&script, "echo line-one\necho line-two\n").expect("write script");
+
+        let result = server
+            .execute_command(Parameters(ExecuteCommandInput {
+                pane_id: "%1".into(),
+                command: None,
+                command_file: Some(script.to_string_lossy().into_owned()),
+                raw_mode: None,
+                no_enter: None,
+                delay_ms: None,
+                wait_ms: None,
+                socket: None,
+            }))
+            .await
+            .expect("execute");
+        assert_eq!(
+            result.is_error,
+            Some(false),
+            "commandFile should be accepted"
+        );
+
+        let canonical = std::fs::canonicalize(&script).expect("canonicalize");
+        let ids = server.tracker.get_active_ids().await;
+        assert_eq!(ids.len(), 1);
+        let recorded = server.tracker.get_command(&ids[0]).await.expect("recorded");
+        assert!(
+            recorded.command.starts_with("bash -- "),
+            "expected bash wrapper, got: {}",
+            recorded.command
+        );
+        assert!(recorded
+            .command
+            .contains(canonical.to_string_lossy().as_ref()));
+    }
+
+    #[tokio::test]
+    async fn execute_command_command_file_rejects_raw_mode() {
+        let _stub = TmuxStub::new();
+        let server = server_default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("payload.sh");
+        std::fs::write(&script, "echo hi\n").expect("write script");
+
+        let result = server
+            .execute_command(Parameters(ExecuteCommandInput {
+                pane_id: "%1".into(),
+                command: None,
+                command_file: Some(script.to_string_lossy().into_owned()),
+                raw_mode: Some(true),
+                no_enter: None,
+                delay_ms: None,
+                wait_ms: None,
+                socket: None,
+            }))
+            .await
+            .expect("execute");
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("requires tracked mode"));
+    }
+
+    #[tokio::test]
+    async fn execute_command_command_file_content_passes_command_filter() {
+        let _stub = TmuxStub::new();
+        let server = server_with_policy(
+            "[security]\nenabled = true\n[security.command_filter]\nmode = \"denylist\"\npatterns = [\"forbidden-cmd\"]\n",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("payload.sh");
+        std::fs::write(&script, "echo ok\nforbidden-cmd --now\n").expect("write script");
+
+        let result = server
+            .execute_command(Parameters(ExecuteCommandInput {
+                pane_id: "%1".into(),
+                command: None,
+                command_file: Some(script.to_string_lossy().into_owned()),
+                raw_mode: None,
+                no_enter: None,
+                delay_ms: None,
+                wait_ms: None,
+                socket: None,
+            }))
+            .await
+            .expect("execute");
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("rejected by policy"));
     }
 
     #[tokio::test]
@@ -5585,7 +5789,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -5614,7 +5819,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -5635,7 +5841,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -5657,7 +5864,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -5678,7 +5886,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -5711,7 +5920,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -5745,7 +5955,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -6144,7 +6355,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -6410,7 +6622,8 @@ mod tests {
 
         let execute = Parameters(ExecuteCommandInput {
             pane_id: "%1".into(),
-            command: "echo hi".into(),
+            command: Some("echo hi".into()),
+            command_file: None,
             raw_mode: Some(true),
             no_enter: None,
             delay_ms: None,
@@ -6434,7 +6647,8 @@ mod tests {
 
         let execute = Parameters(ExecuteCommandInput {
             pane_id: "%1".into(),
-            command: "echo hi".into(),
+            command: Some("echo hi".into()),
+            command_file: None,
             raw_mode: None,
             no_enter: None,
             delay_ms: None,
@@ -6939,7 +7153,8 @@ mod tests {
         let server = server_default();
         let input = Parameters(ExecuteCommandInput {
             pane_id: "%1".into(),
-            command: "echo hi".into(),
+            command: Some("echo hi".into()),
+            command_file: None,
             raw_mode: None,
             no_enter: None,
             delay_ms: None,
@@ -6976,7 +7191,8 @@ mod tests {
         let server = server_default();
         let input = Parameters(ExecuteCommandInput {
             pane_id: "%1".into(),
-            command: "false".into(),
+            command: Some("false".into()),
+            command_file: None,
             raw_mode: None,
             no_enter: None,
             delay_ms: None,
@@ -7014,7 +7230,8 @@ mod tests {
         let server = server_default();
         let input = Parameters(ExecuteCommandInput {
             pane_id: "%1".into(),
-            command: "echo hi".into(),
+            command: Some("echo hi".into()),
+            command_file: None,
             raw_mode: Some(true),
             no_enter: None,
             delay_ms: None,
@@ -7051,7 +7268,8 @@ mod tests {
 
         let execute = Parameters(ExecuteCommandInput {
             pane_id: "%1".into(),
-            command: "echo hi".into(),
+            command: Some("echo hi".into()),
+            command_file: None,
             raw_mode: None,
             no_enter: None,
             delay_ms: None,
@@ -7104,7 +7322,8 @@ mod tests {
 
         let execute = Parameters(ExecuteCommandInput {
             pane_id: "%1".into(),
-            command: "echo hi".into(),
+            command: Some("echo hi".into()),
+            command_file: None,
             raw_mode: None,
             no_enter: None,
             delay_ms: None,
@@ -7261,7 +7480,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,
@@ -7378,7 +7598,8 @@ mod tests {
         let result = server
             .execute_command(Parameters(ExecuteCommandInput {
                 pane_id: "%1".into(),
-                command: "echo hi".into(),
+                command: Some("echo hi".into()),
+                command_file: None,
                 raw_mode: None,
                 no_enter: None,
                 delay_ms: None,

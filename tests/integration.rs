@@ -466,6 +466,89 @@ async fn test_execute_command_tracking() {
 }
 
 #[tokio::test]
+async fn test_execute_command_bash_script_file() {
+    if !should_run_integration_tests() {
+        return;
+    }
+
+    let mut fixture = TmuxFixture::new();
+    let session_name = unique_session_name("cmd-file-test");
+    fixture.track_session(&session_name);
+
+    use tmux_mcp_rs::{commands::CommandTracker, tmux, types::ShellType};
+
+    let socket = fixture.socket();
+    let socket_opt = Some(socket);
+    let socket_owned = Some(socket.to_string());
+
+    let session = tmux::create_session(&session_name, socket_opt)
+        .await
+        .expect("create session");
+    let windows = tmux::list_windows(&session.id, socket_opt)
+        .await
+        .expect("list windows");
+    let panes = tmux::list_panes(&windows[0].id, socket_opt)
+        .await
+        .expect("list panes");
+    let pane_id = &panes[0].id;
+
+    // Multi-line script payload of the kind `commandFile` carries: a tracked
+    // inline command could never contain these newlines.
+    let script_dir = TempDir::new().expect("script dir");
+    let script_path = script_dir.path().join("payload.sh");
+    let result_path = script_dir.path().join("result.txt");
+    std::fs::write(
+        &script_path,
+        format!(
+            "echo line-one\necho line-two\nprintf 'line-one\\nline-two\\n' > '{}'\n",
+            result_path.display()
+        ),
+    )
+    .expect("write script");
+    let quoted = tmux::shell_single_quote(&script_path.to_string_lossy());
+    let command = format!("bash -- {quoted}");
+
+    let tracker = CommandTracker::new(ShellType::Bash);
+    let cmd_id = tracker
+        .execute_command(pane_id, &command, false, false, None, socket_owned.clone())
+        .await
+        .expect("execute command");
+
+    let timeout = Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() > timeout {
+            panic!("script command did not complete within timeout");
+        }
+
+        if let Ok(Some(cmd)) = tracker.check_status(&cmd_id, socket_opt).await {
+            if cmd.status == tmux_mcp_rs::types::CommandStatus::Completed {
+                break;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Assert on side effects and the side-channel exit code rather than pane
+    // scrollback: the echoed wrapper line itself embeds the START/DONE marker
+    // text, which can defeat marker bracketing for short-output commands.
+    let (cmd, timed_out) = tracker
+        .wait_for(&cmd_id, 5_000)
+        .await
+        .expect("wait")
+        .expect("found");
+    assert!(!timed_out);
+    assert_eq!(cmd.exit_code, Some(0));
+    let produced = std::fs::read_to_string(&result_path).expect("script result file");
+    assert_eq!(produced, "line-one\nline-two\n");
+
+    tmux::kill_session(&session.id, socket_opt)
+        .await
+        .expect("kill session");
+}
+
+#[tokio::test]
 async fn test_workflow_synchronized_panes_broadcast() {
     if !should_run_integration_tests() {
         return;
