@@ -466,6 +466,215 @@ async fn test_execute_command_tracking() {
 }
 
 #[tokio::test]
+async fn test_execute_command_bash_script_file() {
+    if !should_run_integration_tests() {
+        return;
+    }
+
+    let mut fixture = TmuxFixture::new();
+    let session_name = unique_session_name("cmd-file-test");
+    fixture.track_session(&session_name);
+
+    use tmux_mcp_rs::{commands::CommandTracker, tmux, types::ShellType};
+
+    let socket = fixture.socket();
+    let socket_opt = Some(socket);
+    let socket_owned = Some(socket.to_string());
+
+    let session = tmux::create_session(&session_name, socket_opt)
+        .await
+        .expect("create session");
+    let windows = tmux::list_windows(&session.id, socket_opt)
+        .await
+        .expect("list windows");
+    let panes = tmux::list_panes(&windows[0].id, socket_opt)
+        .await
+        .expect("list panes");
+    let pane_id = &panes[0].id;
+
+    // Multi-line script payload of the kind `commandFile` carries: a tracked
+    // inline command could never contain these newlines.
+    let script_dir = TempDir::new().expect("script dir");
+    let script_path = script_dir.path().join("payload.sh");
+    let result_path = script_dir.path().join("result.txt");
+    std::fs::write(
+        &script_path,
+        format!(
+            "echo line-one\necho line-two\nprintf 'line-one\\nline-two\\n' > '{}'\n",
+            result_path.display()
+        ),
+    )
+    .expect("write script");
+    let quoted = tmux::shell_single_quote(&script_path.to_string_lossy());
+    let command = format!("bash -- {quoted}");
+
+    let tracker = CommandTracker::new(ShellType::Bash);
+    let cmd_id = tracker
+        .execute_command(pane_id, &command, false, false, None, socket_owned.clone())
+        .await
+        .expect("execute command");
+
+    let timeout = Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() > timeout {
+            panic!("script command did not complete within timeout");
+        }
+
+        if let Ok(Some(cmd)) = tracker.check_status(&cmd_id, socket_opt).await {
+            if cmd.status == tmux_mcp_rs::types::CommandStatus::Completed {
+                break;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Assert on side effects and the side-channel exit code rather than pane
+    // scrollback: the echoed wrapper line itself embeds the START/DONE marker
+    // text, which can defeat marker bracketing for short-output commands.
+    let (cmd, timed_out) = tracker
+        .wait_for(&cmd_id, 5_000)
+        .await
+        .expect("wait")
+        .expect("found");
+    assert!(!timed_out);
+    assert_eq!(cmd.exit_code, Some(0));
+    let produced = std::fs::read_to_string(&result_path).expect("script result file");
+    assert_eq!(produced, "line-one\nline-two\n");
+
+    tmux::kill_session(&session.id, socket_opt)
+        .await
+        .expect("kill session");
+}
+
+#[tokio::test]
+async fn test_cancel_command_interrupts_running() {
+    if !should_run_integration_tests() {
+        return;
+    }
+
+    let mut fixture = TmuxFixture::new();
+    let session_name = unique_session_name("cancel-test");
+    fixture.track_session(&session_name);
+
+    use tmux_mcp_rs::{
+        commands::{CancelOutcome, CommandTracker},
+        tmux,
+        types::{CommandStatus, ShellType},
+    };
+
+    let socket = fixture.socket();
+    let socket_opt = Some(socket);
+    let socket_owned = Some(socket.to_string());
+
+    let session = tmux::create_session(&session_name, socket_opt)
+        .await
+        .expect("create session");
+    let windows = tmux::list_windows(&session.id, socket_opt)
+        .await
+        .expect("list windows");
+    let panes = tmux::list_panes(&windows[0].id, socket_opt)
+        .await
+        .expect("list panes");
+    let pane_id = &panes[0].id;
+
+    let tracker = CommandTracker::new(ShellType::Bash);
+    let cmd_id = tracker
+        .execute_command(
+            pane_id,
+            "sleep 300",
+            false,
+            false,
+            None,
+            socket_owned.clone(),
+        )
+        .await
+        .expect("execute command");
+
+    // Wait until the side-channel watcher owns the command.
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!("command did not reach running state");
+        }
+        if let Some(cmd) = tracker.get_command(&cmd_id).await {
+            if cmd.status == CommandStatus::Running {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Wait until the wrapped line is actually executing (pane_current_command
+    // flips to `sleep`). The typed echo of `sleep 300` appears before bash has
+    // read the line, and an early C-c lands in the tty line discipline, which
+    // flushes pending input along with the interrupted line—taking the next
+    // command's keystrokes with it.
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!("pane did not start executing sleep");
+        }
+        if let Ok(info) = tmux::pane_info(pane_id, socket_opt).await {
+            if info.current_command == "sleep" {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let outcome = tracker
+        .cancel_command(&cmd_id)
+        .await
+        .expect("cancel command")
+        .expect("command known");
+    assert_eq!(outcome, CancelOutcome::Interrupted);
+
+    // Cancel commits the terminal state itself: SIGINT aborts the whole wrapped
+    // command line in an interactive shell, so the side-channel epilogue is not
+    // authoritative for a cancelled command.
+    let (cmd, timed_out) = tracker
+        .wait_for(&cmd_id, 10_000)
+        .await
+        .expect("wait")
+        .expect("found");
+    assert!(!timed_out);
+    assert_eq!(cmd.status, CommandStatus::Cancelled);
+    assert_eq!(cmd.exit_code, None);
+
+    // The pane queue must advance past the cancelled command.
+    let follow_up = tracker
+        .execute_command(
+            pane_id,
+            "echo after-cancel",
+            false,
+            false,
+            None,
+            socket_owned.clone(),
+        )
+        .await
+        .expect("execute follow-up");
+    let (cmd, timed_out) = tracker
+        .wait_for(&follow_up, 15_000)
+        .await
+        .expect("wait follow-up")
+        .expect("found");
+    assert!(!timed_out);
+    assert_eq!(
+        cmd.status,
+        CommandStatus::Completed,
+        "follow-up failed: reason={:?} exit_code={:?}",
+        cmd.reason,
+        cmd.exit_code
+    );
+
+    tmux::kill_session(&session.id, socket_opt)
+        .await
+        .expect("kill session");
+}
+
+#[tokio::test]
 async fn test_workflow_synchronized_panes_broadcast() {
     if !should_run_integration_tests() {
         return;
