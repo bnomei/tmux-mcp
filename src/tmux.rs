@@ -2318,6 +2318,8 @@ pub fn wait_signal_name(secret: &str) -> String {
 /// Does **not** use the global tmux semaphore so long waits do not stall other ops.
 pub async fn wait_for_signal(channel: &str, socket: Option<&str>) -> Result<()> {
     let mut command = build_tmux_command(&["wait-for", channel], socket)?;
+    // An interrupted interactive shell may never signal this waiter.
+    command.kill_on_drop(true);
     let output = command.output().await.map_err(|e| Error::Tmux {
         message: format!("failed to run tmux wait-for: {e}"),
     })?;

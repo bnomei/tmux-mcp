@@ -269,7 +269,7 @@ pub enum CommandStatus {
     Completed,
     /// Side channel reported non-zero exit code.
     Failed,
-    /// Explicitly cancelled or pane purged while active.
+    /// Dequeued before launch or interrupted with exit 130 or a return to the shell.
     Cancelled,
     /// Side channel lost, send failure after accept, or tracking deadline exceeded.
     TrackingError,
@@ -331,7 +331,7 @@ pub struct CommandSnapshot {
     pub output_truncated: bool,
     /// Wall time from accept to completion (or now if still running).
     pub elapsed_ms: u64,
-    /// Explanation for cancelled / tracking_error terminals.
+    /// Explanation for a pending interrupt, cancellation, or tracking error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Present on get-command-result when a wait budget expired while still non-terminal.
@@ -397,7 +397,7 @@ pub struct CommandExecution {
     /// Whether the bounded pane capture could not recover complete output boundaries.
     /// This is independent of command completion, which is side-channel authoritative.
     pub output_truncated: bool,
-    /// Human-readable explanation for cancelled/tracking_error terminals.
+    /// Human-readable explanation for a pending interrupt, cancellation, or tracking error.
     pub reason: Option<String>,
     /// Accept time; used for abandon windows and `elapsed_ms` projection.
     pub started_at: Instant,

@@ -34,7 +34,7 @@ Use it when an agent needs a real TTY, long-running commands, parallel panes, re
 ## What the server provides
 
 - Session, window, pane, client, and buffer tools with structured inputs and outputs.
-- `execute-command` and `get-command-result` for shell commands with command IDs, resource URIs, status, output, and side-channel exit-code tracking (optional `waitMs`; prefer resource subscribe for completion). `execute-command` also accepts `commandFile` to run a script file instead of inline text, and `cancel-command` dequeues or interrupts a tracked command.
+- `execute-command`, `get-command-result`, and `cancel-command` for tracked shell commands with command IDs, resource URIs, status, output, and side-channel exit codes (optional `waitMs`; prefer resource subscribe for completion).
 - Pane, window, session, client, server, and tracked-command resources for lightweight state checks without re-running tools.
 - Optional raw input tools for interactive programs, prompts, REPLs, and TUIs.
 - Runtime policy controls for tool filtering, command filtering, socket/session/pane scoping, and coarse operation groups.
@@ -471,7 +471,7 @@ Tool availability depends on Cargo features and runtime policy. Runtime-denied t
 | Session management | `list-sessions`, `find-session`, `create-session`, `kill-session`, `get-current-session`, `rename-session`. |
 | Window management | `list-windows`, `create-window`, `kill-window`, `rename-window`, `move-window`, `select-window`, `select-layout`, `set-synchronize-panes`. |
 | Pane management | `list-panes`, `split-pane`, `kill-pane`, `rename-pane`, `capture-pane`, `select-pane`, `resize-pane`, `zoom-pane`, `join-pane`, `break-pane`, `swap-pane`. |
-| Command execution | `execute-command` returns `commandId` + `resourceUri`; prefer `resources/subscribe` then read on `resources/updated`, or `get-command-result` with `waitMs`. `cancel-command` dequeues a queued command or SIGINTs a running one. |
+| Command execution | `execute-command` returns `commandId` + `resourceUri`; prefer `resources/subscribe` then read on `resources/updated`, or `get-command-result` with `waitMs`. Use `cancel-command` with the same `commandId` and socket to request cancellation. |
 | Client management | `list-clients`, `detach-client`. |
 | Buffer inspection | `list-buffers`, `show-buffer`, `search-buffer`, `subsearch-buffer`. |
 | Buffer mutation | `save-buffer`, `load-buffer`, `delete-buffer`, `set-buffer`, `append-buffer`, `rename-buffer`. |
@@ -479,7 +479,11 @@ Tool availability depends on Cargo features and runtime policy. Runtime-denied t
 
 Prefer `execute-command` with resource subscribe/read (or `get-command-result` + `waitMs`) for non-interactive commands. Tracked commands queue per pane. Use `capture-pane` for live progress only; do not treat pane DONE markers as authoritative. Use raw input tools only for prompts, REPLs, editors, pagers, and TUIs—and not while a tracked command is running on that pane.
 
-Tracked command snapshots use `schemaVersion: 1` and move through `queued`, `running`, then `completed`, `failed`, `cancelled`, or `tracking_error`. `cancel-command` commits `cancelled`: queued commands are dequeued, and running commands receive SIGINT (`C-c`). Because an interactive shell aborts the whole wrapped command line on SIGINT, the tracker commits the cancelled state itself and wakes the side channel instead of waiting for an epilogue that may never run. Normal tracked commands reject embedded newlines, unquoted shell comment markers (`#`), and unquoted background operators (`&`) because those forms can bypass the tracking epilogue; when inline text is too restrictive, pass `commandFile` (a script file up to 1 MiB) instead of `command`—the script content goes through the same command-filter checks and runs via `bash -- <path>`. Set `rawMode=true` or `noEnter=true` only when you intentionally want to disable side-channel completion tracking; those records remain `running`. Captured `output` is presentation-only: for commands with little output it can include the typed echo of the wrapped command line, marker text included.
+Tracked command snapshots use `schemaVersion: 1`. Normal tracked commands reject embedded newlines, unquoted shell comment markers (`#`), and unquoted background operators (`&`) because those forms can bypass the tracking epilogue. `rawMode=true` and `noEnter=true` disable tracking. Those records remain `running` and cannot be cancelled by ID.
+
+`cancel-command` removes queued work immediately. For running work it sends Ctrl-C once, only when tmux can distinguish a foreground job from the original shell. It can refuse a request during launch, for shell builtins, or in copy mode. A `running` response means the interrupt is pending. Wait for the command resource or `get-command-result` before reusing the pane. Repeating the request returns the current snapshot.
+
+After an interrupt, exit 130 means `cancelled`; other reported exits still mean `completed` or `failed`. If the shell skips the exit report, the tracker infers `cancelled` when tmux again reports the original shell in the foreground on successive checks. This does not prove every child process exited. If tracking fails before confirmation, queued work gets `tracking_error` without being sent. Check the pane before resubmitting. To allow execution without cancellation, list `execute-command` and `get-command-result` individually instead of `@execute` in an allowlist.
 
 `show-buffer` reads at most 65,536 bytes by default. `search-buffer` defaults to 40 context bytes, 50 matches, and 65,536 scanned bytes per buffer; it returns byte offsets and resume cursors when results are truncated. Literal and regex search are always available. Fuzzy matching and similarity scores require the `rapidfuzz` Cargo feature, which is enabled by default.
 

@@ -462,7 +462,7 @@ pub struct SecurityConfig {
     /// Master switch; when false every check short-circuits to allow.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Gates `execute-command` and `get-command-result`.
+    /// Gates `execute-command`, `get-command-result`, and `cancel-command`.
     #[serde(default = "default_true")]
     pub allow_execute_command: bool,
     /// Gates `rawMode` on `execute-command` (tracked wrappers skipped).

@@ -8,11 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `cancel-command` tool: dequeue a queued tracked command or interrupt a running one with SIGINT (`C-c`). The tracker commits `cancelled` immediately and wakes the command's side channel, so the per-pane queue advances without waiting for the tracking deadline. Registered in the `@execute` tool group and gated by `security.allow_execute_command`.
-- `execute-command` accepts `commandFile` (path to a script file, up to 1 MiB) as an alternative to inline `command` text; the script content goes through the same command-filter checks and runs via `bash -- <path>`.
+- `cancel-command` in `@execute` removes queued commands by ID or requests
+  Ctrl-C for a running foreground job. The command snapshot stays `running`
+  while the tracker waits for an exit report or a return to the shell.
 
 ### Fixed
-- Cancelling a running tracked command no longer leaves the pane queue stuck until the tracking deadline when the interactive shell aborts the whole wrapped command line (including its side-channel epilogue) on SIGINT.
 - Corrected `capture-pane` docs: negative offsets count back from the first
   visible row. Omit `end` to capture through the screen bottom, or use `lines`
   alone to include up to that many history lines above the visible screen.
