@@ -24,11 +24,12 @@
   header,footer { justify-content:space-between }
   header { background:var(--chrome); padding-block:10px; display:grid; grid-template-columns:1fr auto; gap:3px 8px }
   header nav { grid-area:1/2/3/3 }
-  h1 { margin:0; font-size:15px; font-weight:650; letter-spacing:-.01em; overflow-wrap:anywhere }
+  h1 { margin:0; align-items:baseline; font-size:15px; font-weight:650; letter-spacing:-.01em; overflow-wrap:anywhere }
   svg { flex:none; height:16px; width:16px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
-  h1 svg { width:22px; height:22px; fill:currentColor; stroke:none }
+  h1 svg { align-self:center; width:22px; height:22px; fill:currentColor; stroke:none }
   h1 b { flex:none; font: bold 17px var(--mono); letter-spacing:-.04em }
-  #context { display:flex; flex-wrap:wrap; gap:2px 14px; color:var(--muted); font-size:12px; overflow-wrap:anywhere }
+  #context, #context div { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 14px }
+  #context { color:var(--muted); font-size:12px; overflow-wrap:anywhere }
   #context code { font:600 12px var(--mono); color:var(--ink) }
   #context:empty { display:none }
   button { cursor:pointer; color:inherit; font:inherit; background:transparent; border:1px solid var(--line); border-radius:var(--border-radius-md,8px); min-height:34px; justify-content:center; padding:5px 10px; font-weight:550 }
@@ -97,11 +98,12 @@
   li button.copied { color:var(--accent-ink) }
   li button:not(.copied) .check, li button.copied .sheets { display:none }
   @media(max-width:640px) {
-    header { row-gap:10px; padding-block:12px }
+    header { row-gap:16px; padding-block:12px }
     header nav { grid-row:1; gap:12px }
     button { min-height:44px; min-width:44px }
     li button { min-height:44px }
-    #context { grid-column:1/-1; row-gap:5px }
+    #context { grid-column:1/-1; row-gap:7px }
+    #context div { width:100% }
   }
   @media(max-width:450px) { header,footer,li,#notice,pre { padding-inline:12px } article { padding-block:12px } pre { font-size:13px } h1 { gap:5px; font-size:14px } }
   @media(max-width:350px) { h1 svg { display:none } }
@@ -245,16 +247,20 @@
   function showContext(data) {
     const route = document.createElement('b');
     route.textContent = data.remote ? 'SSH' : 'Local';
-    context.replaceChildren(route);
+    const connection = document.createElement('div'), pane = document.createElement('div');
+    connection.append(route);
+    context.replaceChildren(connection, pane);
     const socket = args?.socket?.split('/').pop();
-    for (const [label, value] of [['Server',data.serverId], ['Socket',socket], ['Session',data.sessionId], ['Window',data.windowId]]) {
+    for (const [group, label, value] of [
+      [connection,'Server',data.serverId], [connection,'Socket',socket],
+      [pane,'Session',data.sessionId], [pane,'Window',data.windowId], [pane,'Size',`${data.width}\u00a0×\u00a0${data.height}`],
+    ]) {
       if (!value) continue;
       const field = document.createElement('span'), code = document.createElement('code');
       code.textContent = value;
       field.append(label + '\u00a0', code);
-      context.append(field);
+      group.append(field);
     }
-    context.append(`Size\u00a0${data.width}\u00a0×\u00a0${data.height}`);
   }
   function showQueue(items) {
     let position = 0;

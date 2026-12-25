@@ -19,6 +19,10 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check embedded inspector matches its source
+        run: |
+          sh scripts/minify-inspector.sh
+          git diff --exit-code --stat -- src/server/inspector.min.html
 
   clippy:
     name: Clippy Check

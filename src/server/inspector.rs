@@ -7,7 +7,8 @@ use serde_json::json;
 
 pub(super) const INSPECTOR_URI: &str = "ui://tmux/inspector.html";
 const MIME: &str = "text/html;profile=mcp-app";
-const HTML: &str = include_str!("inspector.html");
+// Regenerate with `sh scripts/minify-inspector.sh`. Cargo builds need no Node tooling.
+const HTML: &str = include_str!("inspector.min.html");
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
