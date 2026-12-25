@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+#[cfg(feature = "interactive")]
 use std::time::Duration;
 
 use rmcp::handler::server::router::tool::ToolRouter;

@@ -598,6 +598,7 @@ impl SecurityPolicy {
     }
 
     /// Load `config.toml`, take the `[security]` section, and apply env overlays.
+    #[allow(dead_code)] // Library API; the binary already parsed the entire config.
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path).map_err(|e| Error::Config {
             message: format!("failed to read config file: {e}"),

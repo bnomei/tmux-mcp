@@ -124,7 +124,7 @@ async fn main() {
                     }
                 };
 
-                let policy = match SecurityPolicy::load(path) {
+                let policy = match SecurityPolicy::from_config_with_env(config_file.security) {
                     Ok(p) => p,
                     Err(e) => {
                         eprintln!("Error loading security policy: {e}");
