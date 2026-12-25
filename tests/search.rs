@@ -766,6 +766,112 @@ fn test_fuzzy_and_exact_pages_merge_in_order_and_count_late_skipped_lines() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn test_multi_buffer_pages_stop_at_the_captured_length_after_a_buffer_shrinks() {
+    use tmux_mcp_rs::tmux::search_buffers;
+
+    let mut stub = test_support::TmuxStub::new();
+    stub.remove_var("TMUX_MCP_SSH");
+    let text = "éababaaba";
+    stub.set_var("TMUX_STUB_SHOW_BUFFER", text);
+    // The first buffer shrinks by one byte between list-buffers and show-buffer.
+    // Ten distinct buffers exercise the parallel scan when Rayon is enabled.
+    let names = ["z", "b", "e", "c", "a", "g", "h", "d", "i", "f"];
+    let listing = names
+        .iter()
+        .map(|name| format!("{name}\t{}\t0", text.len() + usize::from(*name == "z")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    stub.set_var("TMUX_STUB_LIST_BUFFERS", listing);
+    let expected: Vec<_> = text
+        .match_indices("aba")
+        .map(|(offset, _)| offset as u64)
+        .collect();
+    for threshold in [1, 100] {
+        let mut resume = BTreeMap::new();
+        let mut actual = BTreeMap::<String, Vec<u64>>::new();
+        for _ in 0..=names.len() * expected.len() {
+            let expected_bytes = names
+                .iter()
+                .map(|name| {
+                    let start = resume.get(*name).copied().unwrap_or(0);
+                    (text.len() as u64 - start).min(4)
+                })
+                .sum::<u64>();
+            let page = search_buffers(
+                None,
+                "aba",
+                SearchMode::Literal,
+                Some(0),
+                Some(3),
+                Some(4),
+                false,
+                false,
+                None,
+                Some(resume),
+                threshold,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.buffers, names);
+            assert!(page.matches.len() <= 3);
+            assert_eq!(page.bytes_scanned_total, expected_bytes);
+            for hit in page.matches {
+                assert_eq!(hit.snippet, "aba");
+                actual.entry(hit.buffer).or_default().push(hit.offset_bytes);
+            }
+            for name in names {
+                let offset = page.resume_from_offset[name] as usize;
+                assert!(text.is_char_boundary(offset));
+                assert_eq!(
+                    page.truncated_buffers.iter().any(|b| b == name),
+                    offset < text.len()
+                );
+            }
+            resume = page.resume_from_offset;
+            if page.truncated_buffers.is_empty() {
+                break;
+            }
+        }
+        for name in names {
+            assert_eq!(resume[name], text.len() as u64);
+            assert_eq!(actual[name], expected);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_completed_literal_cursors_do_not_reopen_buffers() {
+    let mut stub = test_support::TmuxStub::new();
+    stub.remove_var("TMUX_MCP_SSH");
+    stub.set_var("TMUX_STUB_LIST_BUFFERS", "a\t7\t0\nb\t3\t0");
+    stub.set_var("TMUX_STUB_ERROR_CMD", "show-buffer");
+    let cursors = BTreeMap::from([("a".to_owned(), 7), ("b".to_owned(), 3)]);
+    let replay = tmux_mcp_rs::tmux::search_buffers(
+        None,
+        "aba",
+        SearchMode::Literal,
+        None,
+        Some(1),
+        Some(4),
+        false,
+        false,
+        None,
+        Some(cursors.clone()),
+        5,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(replay.resume_from_offset, cursors);
+    assert_eq!(replay.bytes_scanned_total, 0);
+    assert!(replay.truncated_buffers.is_empty());
+    assert!(replay.matches.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn test_subsearch_buffer_rounds_utf8_edges_like_in_memory_search() {
     let text = "prefix🦀x🌍suffix";
     let mut stub = test_support::TmuxStub::new();

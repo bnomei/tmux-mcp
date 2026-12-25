@@ -1990,12 +1990,13 @@ async fn load_buffer_window(
             message: format!("failed to create temp file: {e}"),
         })?;
         show_buffer_to_file(Some(buffer), temp.path(), socket).await?;
-        let metadata_len = std::fs::metadata(temp.path())
+        // The buffer may have shrunk since list-buffers. Only the captured
+        // bytes can determine whether another page exists.
+        let full_len = std::fs::metadata(temp.path())
             .map_err(|e| Error::Tmux {
                 message: format!("failed to stat temp buffer file: {e}"),
             })?
-            .len();
-        let full_len = size_hint.unwrap_or(metadata_len).max(metadata_len) as usize;
+            .len() as usize;
         if window_start as usize > full_len {
             return Err(Error::InvalidArgument {
                 message: format!(
@@ -2094,31 +2095,30 @@ pub async fn search_buffers(
             .copied()
             .unwrap_or(0);
         let size_hint = size_by_name.get(buffer).copied();
-        if requires_full_scan {
-            if let Some(size) = size_hint {
-                if resume_offset > size {
-                    return Err(Error::InvalidArgument {
-                        message: format!(
-                            "resumeFromOffset {resume_offset} exceeds buffer '{buffer}' length {size}"
-                        ),
-                    });
-                }
-                if resume_offset == size {
-                    buffer_texts.push(BufferText {
-                        name: buffer.clone(),
-                        text: String::new(),
-                        base_offset: size as usize,
-                        full_len: size as usize,
-                    });
-                    continue;
-                }
-                if max_scan_for_window < size {
-                    return Err(Error::InvalidArgument {
-                        message: format!(
-                            "regex/fuzzy search requires maxScanBytes to cover the full buffer because resumeFromOffset cannot preserve partial matcher state; buffer '{buffer}' requires at least {size} bytes"
-                        ),
-                    });
-                }
+        if let Some(size) = size_hint {
+            if requires_full_scan && resume_offset > size {
+                return Err(Error::InvalidArgument {
+                    message: format!(
+                        "resumeFromOffset {resume_offset} exceeds buffer '{buffer}' length {size}"
+                    ),
+                });
+            }
+            // Keep completed cursors in the response without fetching the buffer again.
+            if resume_offset == size {
+                buffer_texts.push(BufferText {
+                    name: buffer.clone(),
+                    text: String::new(),
+                    base_offset: size as usize,
+                    full_len: size as usize,
+                });
+                continue;
+            }
+            if requires_full_scan && max_scan_for_window < size {
+                return Err(Error::InvalidArgument {
+                    message: format!(
+                        "regex/fuzzy search requires maxScanBytes to cover the full buffer because resumeFromOffset cannot preserve partial matcher state; buffer '{buffer}' requires at least {size} bytes"
+                    ),
+                });
             }
         }
         let window_start = if requires_full_scan { 0 } else { resume_offset };
