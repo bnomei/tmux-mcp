@@ -1378,3 +1378,71 @@ async fn test_workflow_id_first_targeting() {
         .await
         .expect("kill session");
 }
+
+#[tokio::test]
+async fn test_capture_pane_history_offsets() {
+    if !should_run_integration_tests() {
+        return;
+    }
+
+    let mut fixture = TmuxFixture::new();
+    let session_name = unique_session_name("capture-tail-test");
+    fixture.track_session(&session_name);
+
+    use tmux_mcp_rs::tmux;
+
+    let socket = fixture.socket();
+    let socket_opt = Some(socket);
+
+    // Run the command directly so the shell cannot echo the markers as input.
+    let pane = Command::new("tmux")
+        .args([
+            "-S",
+            socket,
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            &session_name,
+            "-y",
+            "5",
+            r"printf 'A\nB\nC\nD\nE'; read line; printf 'F\nG'; read line",
+        ])
+        .output()
+        .expect("create five-row pane");
+    assert!(pane.status.success(), "{pane:?}");
+    let pane_id = std::str::from_utf8(&pane.stdout).unwrap().trim();
+    let capture = |lines, start, end| {
+        tmux::capture_pane(pane_id, lines, false, start, end, false, socket_opt)
+    };
+
+    wait_for_pane_output(pane_id, "D\nE", Duration::from_secs(5), socket).await;
+    assert_eq!(
+        capture(None, Some(-20), Some(-1)).await.unwrap().trim_end(),
+        "A"
+    );
+    assert_eq!(
+        capture(None, Some(-20), None).await.unwrap().trim_end(),
+        "A\nB\nC\nD\nE"
+    );
+
+    // Enter advances to F, scrolling A and B into history once G appears.
+    tmux::send_keys(pane_id, "Enter", false, socket_opt)
+        .await
+        .unwrap();
+    wait_for_pane_output(pane_id, "F\nG", Duration::from_secs(5), socket).await;
+    assert_eq!(
+        capture(None, Some(-20), Some(-1)).await.unwrap().trim_end(),
+        "A\nB"
+    );
+    assert_eq!(
+        capture(None, None, Some(-1)).await.unwrap().trim_end(),
+        "B\nC"
+    );
+    assert_eq!(
+        capture(Some(1), None, None).await.unwrap().trim_end(),
+        "B\nC\nD\nE\nF\nG"
+    );
+}
