@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Cancelling a running tracked command no longer leaves the pane queue stuck until the tracking deadline when the interactive shell aborts the whole wrapped command line (including its side-channel epilogue) on SIGINT.
+- Corrected `capture-pane` docs: negative offsets count back from the first
+  visible row. Omit `end` to capture through the screen bottom, or use `lines`
+  alone to include up to that many history lines above the visible screen.
 
 ## [0.6.0] - 2026-07-11
 
