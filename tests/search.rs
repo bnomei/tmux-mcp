@@ -10,6 +10,10 @@ use rstest::rstest;
 use tmux_mcp_rs::tmux::{search_text, subsearch_text, SearchOptions, SubsearchOptions};
 use tmux_mcp_rs::types::SearchMode;
 
+#[cfg(unix)]
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 const FIXTURE_PATH: &str = "tests/fixtures/old-man-and-the-sea.txt";
 
 /// Load the fixture text, or `None` if absent. It is gitignored to avoid
@@ -631,4 +635,166 @@ fn top_level_regex_rejects_zero_length_hits_that_offsets_cannot_page() {
     .expect_err("zero-length hits cannot use an offset-only cursor");
     assert!(error.to_string().contains("zero-length match"));
     assert!(error.to_string().contains("without duplicates"));
+}
+
+#[test]
+fn test_regex_rejects_zero_length_hits_beyond_the_page_cap() {
+    let error = search_text(
+        "log",
+        "a a a ",
+        "a|$",
+        SearchMode::Regex,
+        SearchOptions {
+            max_matches: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("zero-length match at byte 6"));
+}
+
+#[test]
+fn test_completed_regex_cursor_does_not_search_an_artificial_empty_slice() {
+    let search = |resume_from_offset| {
+        search_text(
+            "log",
+            "hello",
+            "^hello|^",
+            SearchMode::Regex,
+            SearchOptions {
+                resume_from_offset,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let first = search(None);
+    assert_eq!(first.total_matches, 1);
+    let replay = search(Some(first.resume_from_offset));
+    assert!(replay.matches.is_empty());
+    assert!(replay.truncated_buffers.is_empty());
+    assert_eq!(replay.bytes_scanned_total, 0);
+}
+
+#[test]
+fn test_subsearch_rejects_non_progressing_budgets_and_split_utf8_cursors() {
+    for (max_matches, resume_from_offset, expected) in [
+        (0, None, "maxMatches"),
+        (1, Some(2), "UTF-8 character boundary"),
+    ] {
+        let error = subsearch_text(
+            "log",
+            "a🦀x!",
+            5,
+            1,
+            "🦀",
+            SearchMode::Literal,
+            SubsearchOptions {
+                context_bytes: 4,
+                max_matches: Some(max_matches),
+                include_similarity: false,
+                fuzzy_match: false,
+                similarity_threshold: None,
+                resume_from_offset,
+            },
+        )
+        .expect_err("subsearch must not return a stuck or rewound cursor");
+        assert!(error.to_string().contains(expected));
+    }
+}
+
+#[test]
+fn test_subsearch_pages_preserve_regex_context_and_stop_at_the_anchor_window() {
+    let text = "prefix🦀x🌍suffix";
+    let mut resume_from_offset = None;
+    for (offset, len, next) in [(6, 4, Some(10)), (10, 1, Some(15)), (15, 0, None)] {
+        let page = subsearch_text(
+            "log",
+            text,
+            10,
+            1,
+            "🦀|^x🌍|x|$",
+            SearchMode::Regex,
+            SubsearchOptions {
+                context_bytes: 1,
+                max_matches: Some(1),
+                include_similarity: false,
+                fuzzy_match: false,
+                similarity_threshold: None,
+                resume_from_offset,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.matches.len(), 1);
+        let hit = &page.matches[0];
+        assert_eq!((hit.offset_bytes, hit.match_len), (offset, len));
+        assert_eq!(page.truncated_buffers.is_empty(), next.is_none());
+        resume_from_offset = page.resume_from_offset.get("log").copied();
+        assert_eq!(resume_from_offset, next);
+    }
+}
+
+#[cfg(feature = "rapidfuzz")]
+#[test]
+fn test_fuzzy_and_exact_pages_merge_in_order_and_count_late_skipped_lines() {
+    let text = format!(
+        "helo\nhello hello\nhelo\nhella\nhello\n{}",
+        "-".repeat(4097)
+    );
+    let mut resume_from_offset = None;
+    for offset in [0, 5, 11, 17, 22, 28] {
+        let page = search_text(
+            "log",
+            &text,
+            "hello",
+            SearchMode::Literal,
+            SearchOptions {
+                max_matches: Some(1),
+                similarity_threshold: Some(0.75),
+                resume_from_offset,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.matches.len(), 1);
+        assert_eq!(page.matches[0].offset_bytes, offset);
+        assert_eq!(page.fuzzy_skipped_lines, 1);
+        assert_eq!(page.truncated_buffers.is_empty(), offset == 28);
+        resume_from_offset = Some(page.resume_from_offset);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_subsearch_buffer_rounds_utf8_edges_like_in_memory_search() {
+    let text = "prefix🦀x🌍suffix";
+    let mut stub = test_support::TmuxStub::new();
+    stub.remove_var("TMUX_MCP_SSH");
+    stub.set_var("TMUX_STUB_LIST_BUFFERS", format!("log\t{}\t0", text.len()));
+    stub.set_var("TMUX_STUB_SHOW_BUFFER", text);
+    for threshold in [1, 100] {
+        let page = tmux_mcp_rs::tmux::subsearch_buffer(
+            "log",
+            10,
+            1,
+            1,
+            None,
+            "🦀x🌍",
+            SearchMode::Literal,
+            Some(1),
+            false,
+            false,
+            None,
+            threshold,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.matches.len(), 1);
+        assert_eq!(page.matches[0].offset_bytes, 6);
+        assert_eq!(page.matches[0].snippet, "🦀x🌍");
+        assert_eq!(page.bytes_scanned_total, 9);
+        assert!(page.truncated_buffers.is_empty());
+        assert!(page.resume_from_offset.is_empty());
+    }
 }

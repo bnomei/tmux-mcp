@@ -1168,8 +1168,12 @@ fn collect_matches(
     regex: Option<&Regex>,
     fuzzy_enabled: bool,
     similarity_threshold: f32,
+    max_matches: u32,
 ) -> MatchCollection {
     let scan_text = &ctx.text[range.search_start..range.search_end];
+    // Each ordered stream needs at most one extra hit for the next cursor.
+    // Building snippets for every hit can otherwise cost the entire window per hit.
+    let limit = (max_matches as usize).saturating_add(1);
     let mut matches: Vec<BufferSearchMatch> = Vec::new();
     let mut seen_offsets: BTreeSet<u64> = BTreeSet::new();
     let mut fuzzy_skipped_lines: u32 = 0;
@@ -1178,6 +1182,9 @@ fn collect_matches(
 
     if mode == SearchMode::Literal {
         for (offset, _) in scan_text.match_indices(ctx.query) {
+            if matches.len() == limit {
+                break;
+            }
             let absolute = range.search_start.saturating_add(offset);
             if !range.contains_start(absolute) {
                 continue;
@@ -1189,7 +1196,9 @@ fn collect_matches(
                 range.context_start,
                 range.context_end,
             ));
-            seen_offsets.insert(absolute as u64);
+            if fuzzy_enabled {
+                seen_offsets.insert(absolute as u64);
+            }
         }
     } else if let Some(regex) = regex {
         for m in regex.find_iter(scan_text) {
@@ -1198,7 +1207,8 @@ fn collect_matches(
             if match_len == 0 && zero_length_regex_offset.is_none() {
                 zero_length_regex_offset = Some(ctx.base_offset.saturating_add(absolute) as u64);
             }
-            if !range.contains_start(absolute) {
+            // Keep checking for zero-length hits even beyond the page cap.
+            if matches.len() == limit || !range.contains_start(absolute) {
                 continue;
             }
             matches.push(build_match(
@@ -1208,11 +1218,14 @@ fn collect_matches(
                 range.context_start,
                 range.context_end,
             ));
-            seen_offsets.insert(absolute as u64);
+            if fuzzy_enabled {
+                seen_offsets.insert(absolute as u64);
+            }
         }
     }
 
     if fuzzy_enabled {
+        let exact_count = matches.len();
         let mut offset = 0usize;
         for line in scan_text.split('\n') {
             let line_len = line.len();
@@ -1220,7 +1233,7 @@ fn collect_matches(
                 if line_len > FUZZY_MAX_LINE_BYTES {
                     fuzzy_skipped_lines = fuzzy_skipped_lines.saturating_add(1);
                     fuzzy_skipped_bytes = fuzzy_skipped_bytes.saturating_add(line_len as u64);
-                } else {
+                } else if matches.len() - exact_count < limit {
                     let (score, best_start, best_len) = best_fuzzy_window(ctx.query, line);
                     if score >= similarity_threshold && best_len > 0 {
                         let absolute = range
@@ -1277,7 +1290,11 @@ fn resolve_similarity_flags(
     Ok((include_similarity, fuzzy_enabled, threshold))
 }
 
-fn execute_scan_plan(plan: &BufferScanPlan, execution: &ScanExecution<'_>) -> BufferScanResult {
+fn execute_scan_plan(
+    plan: &BufferScanPlan,
+    execution: &ScanExecution<'_>,
+    max_matches: u32,
+) -> BufferScanResult {
     let buffer = &plan.buffer;
     let ctx = MatchContext {
         buffer: &buffer.name,
@@ -1291,9 +1308,13 @@ fn execute_scan_plan(plan: &BufferScanPlan, execution: &ScanExecution<'_>) -> Bu
         &ctx,
         plan.range,
         execution.mode,
-        execution.regex,
+        // A completed cursor is not a fresh empty haystack for anchors like `^`.
+        execution
+            .regex
+            .filter(|_| buffer.full_len == 0 || plan.range.search_start < plan.range.search_end),
         execution.fuzzy_enabled,
         execution.similarity_threshold,
+        max_matches,
     );
     BufferScanResult {
         name: buffer.name.clone(),
@@ -1547,7 +1568,7 @@ fn search_texts(
             use rayon::prelude::*;
             scan_plans
                 .par_iter()
-                .map(|plan| execute_scan_plan(plan, &execution))
+                .map(|plan| execute_scan_plan(plan, &execution, max_matches))
                 .collect()
         }
         #[cfg(not(feature = "rayon"))]
@@ -1557,7 +1578,7 @@ fn search_texts(
     } else {
         scan_plans
             .iter()
-            .map(|plan| execute_scan_plan(plan, &execution))
+            .map(|plan| execute_scan_plan(plan, &execution, max_matches))
             .collect()
     };
 
@@ -1738,14 +1759,19 @@ fn subsearch_text_view(
         });
     }
 
-    let mut scan_start = clamp_char_boundary(
+    let window_start = clamp_char_boundary(
         &buffer.text,
         start.saturating_sub(buffer.base_offset),
         false,
     );
     let scan_end = clamp_char_boundary(&buffer.text, end.saturating_sub(buffer.base_offset), true);
     let max_matches = options.max_matches.unwrap_or(DEFAULT_SEARCH_MAX_MATCHES);
-    if let Some(resume_offset) = options.resume_from_offset {
+    if max_matches == 0 {
+        return Err(Error::InvalidArgument {
+            message: "maxMatches must be greater than zero".into(),
+        });
+    }
+    let eligible_start = if let Some(resume_offset) = options.resume_from_offset {
         let resume_offset = resume_offset as usize;
         if resume_offset > buffer.full_len {
             return Err(Error::InvalidArgument {
@@ -1755,17 +1781,31 @@ fn subsearch_text_view(
                 ),
             });
         }
-        if resume_offset < start || resume_offset > end {
+        if !(buffer.base_offset + window_start..=buffer.base_offset + scan_end)
+            .contains(&resume_offset)
+        {
             return Err(Error::InvalidArgument {
                 message: format!("resumeFromOffset {resume_offset} is outside the anchor window"),
             });
         }
-        scan_start = clamp_char_boundary(
-            &buffer.text,
-            resume_offset.saturating_sub(buffer.base_offset),
-            false,
-        );
-    }
+        let relative = resume_offset - buffer.base_offset;
+        if !buffer.text.is_char_boundary(relative) {
+            return Err(Error::InvalidArgument {
+                message: format!(
+                    "resumeFromOffset {resume_offset} is not a UTF-8 character boundary"
+                ),
+            });
+        }
+        relative
+    } else {
+        window_start
+    };
+    // Preserve regex anchors and fuzzy line state across pages of this fixed window.
+    let scan_start = if mode == SearchMode::Regex || fuzzy_enabled {
+        window_start
+    } else {
+        eligible_start
+    };
 
     let regex = if mode == SearchMode::Regex {
         Some(Regex::new(query).map_err(|e| Error::InvalidArgument {
@@ -1786,11 +1826,11 @@ fn subsearch_text_view(
     let range = MatchRange {
         search_start: scan_start,
         search_end: scan_end,
-        eligible_start: scan_start,
+        eligible_start,
         // Preserve zero-width matches at the end of the fixed anchor window.
         // Top-level paged search rejects those because its cursor is offset-only.
         eligible_end: scan_end.saturating_add(1),
-        context_start: scan_start,
+        context_start: window_start,
         context_end: scan_end,
     };
     let collection = collect_matches(
@@ -1800,6 +1840,7 @@ fn subsearch_text_view(
         regex.as_ref(),
         fuzzy_enabled,
         similarity_threshold,
+        max_matches,
     );
     let all_matches = collection.matches;
 
@@ -1834,15 +1875,6 @@ fn subsearch_text_view(
         let next_match = &all_matches[added];
         resume_from_offset.insert(buffer.name.clone(), next_match.offset_bytes);
         truncated_buffers.push(buffer.name.clone());
-    }
-
-    if end < buffer.full_len {
-        resume_from_offset
-            .entry(buffer.name.clone())
-            .or_insert(end as u64);
-        if !truncated_buffers.contains(&buffer.name) {
-            truncated_buffers.push(buffer.name.clone());
-        }
     }
 
     let total_matches = output_matches.len() as u32;
@@ -2110,10 +2142,14 @@ pub async fn subsearch_buffer(
 
     let context = context_bytes as u64;
     let anchor_len_u64 = anchor_len as u64;
-    let start = anchor_offset.saturating_sub(context);
+    // Load both edge scalars before rounding the logical window outwards.
+    let start = anchor_offset
+        .saturating_sub(context)
+        .saturating_sub(UTF8_WINDOW_SLACK_BYTES);
     let end = anchor_offset
         .saturating_add(anchor_len_u64)
-        .saturating_add(context);
+        .saturating_add(context)
+        .saturating_add(UTF8_WINDOW_SLACK_BYTES);
     let window_len = end.saturating_sub(start);
 
     let window = load_buffer_window(

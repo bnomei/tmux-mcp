@@ -714,7 +714,7 @@ pub struct SubsearchBufferInput {
     /// Half-window of context around the anchor used as the scan range.
     #[serde(rename = "contextBytes", alias = "context_bytes")]
     pub context_bytes: u32,
-    /// Resume cursor within the anchor window for paged subsearch.
+    /// Absolute byte offset within the buffer, inside the same anchor window.
     #[serde(rename = "resumeFromOffset")]
     pub resume_from_offset: Option<u64>,
     /// Search query (literal text or regex depending on `mode`).
@@ -1804,7 +1804,7 @@ impl TmuxMcpServer {
 
     #[tool(
         name = "subsearch-buffer",
-        description = "Anchor-scoped follow-up search within a UTF-8 buffer (literal/regex, optional fuzzy); offsets are absolute; resumeFromOffset is relative to the anchor window; fuzzy matching skips very long lines.",
+        description = "Search around a prior UTF-8 buffer match (literal/regex, optional fuzzy). All offsets, including resumeFromOffset, are absolute byte offsets in the buffer. Fuzzy matching skips very long lines.",
         annotations(read_only_hint = true, idempotent_hint = true),
         output_schema = rmcp::handler::server::common::schema_for_type::<BufferSearchOutput>()
     )]
