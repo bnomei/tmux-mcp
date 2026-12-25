@@ -2482,12 +2482,21 @@ pub async fn send_keys(
     socket: Option<&str>,
 ) -> Result<()> {
     if literal {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        for chunk in chunk_literal_payload(keys) {
+        let mut remaining = keys;
+        while !remaining.is_empty() {
+            let mut end = remaining.len().min(MAX_LITERAL_CHUNK_BYTES);
+            while !remaining.is_char_boundary(end) {
+                end -= 1;
+            }
+            // tmux parses a trailing semicolon even with -l and --. Leave
+            // room for its escape and quote each argument after splitting.
+            if end == MAX_LITERAL_CHUNK_BYTES && remaining[..end].ends_with(';') {
+                end -= 1;
+            }
+            let chunk = metadata_arg(&remaining[..end], false);
             execute_tmux_with_socket(&["send-keys", "-t", pane_id, "-l", "--", &chunk], socket)
                 .await?;
+            remaining = &remaining[end..];
         }
     } else {
         execute_tmux_with_socket(&["send-keys", "-t", pane_id, "--", keys], socket).await?;
@@ -2536,27 +2545,14 @@ pub async fn send_keys_hex(pane_id: &str, hex: &str, socket: Option<&str>) -> Re
 /// Max UTF-8 bytes per `send-keys -l` invocation to stay under argv/tmux limits.
 const MAX_LITERAL_CHUNK_BYTES: usize = 4000;
 
-fn chunk_literal_payload(keys: &str) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    for ch in keys.chars() {
-        let ch_len = ch.len_utf8();
-        if !current.is_empty() && current.len() + ch_len > MAX_LITERAL_CHUNK_BYTES {
-            chunks.push(current);
-            current = String::new();
-        }
-        current.push(ch);
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
-}
-
 /// Paste UTF-8 into a pane via a disposable paste buffer (`paste-buffer -p -d`).
 ///
 /// Cleans up the staging buffer if paste fails after set-buffer succeeds.
 pub async fn paste_text(pane_id: &str, content: &str, socket: Option<&str>) -> Result<()> {
+    // tmux does not create a buffer when load-buffer receives zero bytes.
+    if content.is_empty() {
+        return Ok(());
+    }
     let buffer_name = format!("__tmux_mcp_paste_{}", Uuid::new_v4());
     set_buffer(&buffer_name, content, socket).await?;
     let result = execute_tmux_with_socket(
@@ -3012,18 +3008,17 @@ mod tests {
             log_path.to_str().expect("log path"),
         );
 
-        let payload = "a".repeat(MAX_LITERAL_CHUNK_BYTES + 25);
+        let prefix = "a".repeat(MAX_LITERAL_CHUNK_BYTES - 2);
+        let payload = format!("{prefix};;🍵#W;end\\;");
         send_keys("%1", &payload, true, None)
             .await
             .expect("send keys");
 
         let log = fs::read_to_string(&log_path).expect("read log");
         let lines: Vec<&str> = log.lines().collect();
-        assert!(lines.len() >= 2);
-        for line in lines {
-            let chunk = line.split_whitespace().last().unwrap_or("");
-            assert!(chunk.len() <= MAX_LITERAL_CHUNK_BYTES);
-        }
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(&format!("-l -- {prefix}\\;")));
+        assert!(lines[1].ends_with(r"-l -- ;🍵#W;end\\;"));
     }
 
     #[test]
@@ -3066,6 +3061,13 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("-H"));
         assert!(lines[0].contains("1b 5b 31 33 3b 32 75"));
+    }
+
+    #[tokio::test]
+    async fn test_paste_text_empty_skips_buffer_upload() {
+        let mut stub = TmuxStub::new();
+        stub.set_var("TMUX_STUB_ERROR_CMD", "load-buffer");
+        paste_text("%1", "", None).await.expect("empty paste");
     }
 
     #[tokio::test]
