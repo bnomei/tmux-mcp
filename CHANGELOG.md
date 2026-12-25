@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-25
+
+### Changed
+- Updated Rust dependencies while keeping the MCP SDK (`rmcp`) at 2.2.0.
+- Empty buffer replacements now return an error instead of reporting success.
+
+### Fixed
+- Command tracking survives dropped requests. Fixed races in cancellation,
+  wait timeouts, queue retention and cleanup of completed commands.
+- Large uploads no longer stall when a subprocess fills its output pipes.
+- Concurrent appends through one server preserve each write. Renaming a buffer
+  to itself preserves its contents. Buffer names, paths and input stay literal.
+- Search pages respect UTF-8 boundaries and shrinking buffers. Regex and fuzzy
+  searches return the correct context and limit memory used for matches.
+- Fixed percentage splits, session targeting and client metadata on older tmux
+  versions. Tested with tmux 3.0, 3.5a and 3.8.
+- Startup now reads the security policy and server settings from the same
+  configuration snapshot.
+
 ## [0.7.0] - 2026-12-25
 
 ### Added

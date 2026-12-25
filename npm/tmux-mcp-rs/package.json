@@ -1,6 +1,6 @@
 {
   "name": "@bnomei/tmux-mcp-rs",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Tmux MCP server in Rust — npm wrapper that downloads the matching GitHub Release binary.",
   "homepage": "https://github.com/bnomei/tmux-mcp",
   "repository": {
