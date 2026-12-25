@@ -116,6 +116,9 @@ try {
   const second = await invoke('execute-command', {paneId:other, command:'echo queued', waitMs:0});
   const nextCall = {name:tool.name, arguments:{paneId:other, lines:2}};
   const active = await request('tools/call', nextCall);
+  assert.match(active.structuredContent.serverId, /^[0-9a-f]{8}$/);
+  assert.equal(active.structuredContent.serverId, result.structuredContent.serverId);
+  assert.notEqual(active.structuredContent.targetId, result.structuredContent.targetId);
   assert.deepEqual(active.structuredContent.queue.map(q => q.commandId), [first.commandId, second.commandId]);
   function click(label) {
     const button = browser('snapshot', '-i').match(new RegExp(`button "${label}" \\[ref=(e\\d+)\\]`));
@@ -167,6 +170,22 @@ try {
   browser('wait', '700');
   assert.equal(browser('eval', 'window.calls'), paused);
   assert(browser('snapshot').includes('No tracked commands'));
+  // A noisy pane replaces the bounded tail; its row numbers refer to the
+  // snapshot, not to the (possibly much longer) underlying tmux history.
+  const noisy = tmux('new-window', '-dP', '-t', 'visible', '-F', '#{pane_id}', 'seq 1 10000; sleep 60').trim();
+  const args = {paneId:noisy};
+  let tail;
+  for (let attempts = 0; attempts < 30; attempts++) {
+    tail = await request('tools/call', {name:tool.name,arguments:args});
+    if (tail.structuredContent.text?.endsWith('10000')) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.equal(tail.structuredContent.text, Array.from({length:100}, (_,i) => 9901+i).join('\n'));
+  assert(tail.structuredContent.truncated);
+  browser('eval', `bridge.sendToolInput({arguments:${JSON.stringify(args)}})`);
+  browser('eval', `bridge.sendToolResult(${JSON.stringify(tail)})`);
+  const flooded = browser('snapshot');
+  assert(flooded.includes('Rows 86–100 of 100') && flooded.includes('Earlier output omitted'), flooded);
   browser('eval', 'bridge.teardownResource({})');
   // Reopen the old snapshot after the live session drops out of the allowlist.
   tmux('rename-session', '-t', 'visible', 'denied');

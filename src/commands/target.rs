@@ -14,6 +14,14 @@ pub(crate) struct PaneKey {
 }
 
 impl PaneKey {
+    /// Display label shared by panes and socket aliases, without exposing the route.
+    pub(crate) fn server_id(&self) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        static HASH: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+        let server = (&self.server_socket, self.server_pid, self.server_started_at);
+        format!("{:08x}", HASH.hash_one(server) as u32)
+    }
+
     /// Per-process comparison token, never an authorization credential.
     pub(crate) fn inspection_id(&self) -> String {
         use std::hash::{BuildHasher, RandomState};

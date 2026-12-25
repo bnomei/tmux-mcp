@@ -45,6 +45,8 @@ struct QueueSummary {
 struct Inspection {
     pane_id: String,
     target_id: String,
+    /// Process-local server label for display only, never a refresh token.
+    server_id: String,
     remote: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
@@ -133,7 +135,7 @@ fn ui_meta(value: serde_json::Value) -> MetaObject {
 
 #[tool_router(router = inspector_tool_router, vis = "pub(super)")]
 impl TmuxMcpServer {
-    // r[impl tmux.pane.inspector]
+    // r[impl tmux.pane.inspector+2]
     pub(super) fn inspector_visible(policy: &SecurityPolicy) -> bool {
         ["inspect-pane", "list-panes", "capture-pane"]
             .iter()
@@ -162,7 +164,7 @@ impl TmuxMcpServer {
             .with_cache_scope(CacheScope::Private))
     }
 
-    // r[impl tmux.pane.inspector]
+    // r[impl tmux.pane.inspector+2]
     fn inspect_queue(&self, key: &crate::commands::PaneKey) -> crate::errors::Result<QueueSummary> {
         let (blocked, queue) = self.tracker.active_queue(key)?;
         Ok(QueueSummary {
@@ -190,7 +192,7 @@ impl TmuxMcpServer {
         })
     }
 
-    // r[impl tmux.pane.inspector]
+    // r[impl tmux.pane.inspector+2]
     // r[impl tmux.inspector.live+2]
     #[tool(
         name = "inspect-pane",
@@ -246,18 +248,7 @@ impl TmuxMcpServer {
         if input.target_id.as_ref().is_some_and(|id| id != &target_id) {
             return failure("replaced", "Pane replaced. Inspect it again.");
         }
-        let info = match tmux::pane_info(pane, socket).await {
-            Ok(info) if info.id == *pane => info,
-            _ => return failure("unavailable", "Pane unavailable."),
-        };
-        if self
-            .enforce_session_target(&info.session_id, socket)
-            .await
-            .is_err()
-        {
-            return failure("denied", "Pane access denied.");
-        }
-        let raw = tmux::capture_pane(pane, Some(lines + 1), false, None, None, false, socket).await;
+        let raw = tmux::inspect_capture(pane, lines + 1, socket).await;
         // The post-capture inventory authorizes both the screen and its queue.
         let verified = match verify_target().await {
             Ok(key) if key != target => {
@@ -275,23 +266,31 @@ impl TmuxMcpServer {
         else {
             return failure("unavailable", "Pane unavailable.");
         };
-        let (text, truncated) = tail(&raw, lines as usize);
+        if self
+            .policy
+            .check_session_identity(&raw.session_id, Some(&raw.session_name))
+            .is_err()
+        {
+            return failure("denied", "Pane access denied.");
+        }
+        let (text, truncated) = tail(&raw.text, lines as usize);
         let snapshot = Inspection {
             pane_id: input.pane_id,
             target_id,
+            server_id: verified.server_id(),
             remote,
             session_id: self
                 .policy
                 .check_tool("list-sessions")
                 .is_ok()
-                .then_some(info.session_id),
+                .then_some(raw.session_id),
             window_id: self
                 .policy
                 .check_tool("list-windows")
                 .is_ok()
-                .then_some(info.window_id),
-            width: info.width,
-            height: info.height,
+                .then_some(raw.window_id),
+            width: raw.width,
+            height: raw.height,
             text,
             truncated,
             summary,
@@ -335,7 +334,7 @@ mod tests {
         assert_eq!(tail("\n\n", 1), (String::new(), false));
     }
 
-    // r[verify tmux.pane.inspector]
+    // r[verify tmux.pane.inspector+2]
     #[tokio::test]
     async fn test_inspector_policy_and_resource_agree() {
         for denied in ["inspect-pane", "list-panes", "capture-pane"] {
@@ -357,7 +356,7 @@ mod tests {
         assert_eq!(read["contents"][0]["text"], HTML);
     }
 
-    // r[verify tmux.pane.inspector]
+    // r[verify tmux.pane.inspector+2]
     #[tokio::test]
     async fn test_inspector_queue_is_target_scoped_and_never_includes_command_text() {
         let mut stub = TmuxStub::new();
@@ -432,6 +431,9 @@ mod tests {
         };
         let first = inspect(json!({"paneId":"%1"})).await;
         assert_eq!(first["remote"], false);
+        let other = inspect(json!({"paneId":"%1", "socket":"/other/default"})).await;
+        assert_ne!(first["serverId"], other["serverId"]);
+        assert!(!other.to_string().contains("/other/default"));
         assert_eq!(first["queue"][0]["commandId"], id.to_string());
         assert_eq!(first["blocked"], false);
         assert!(first["targetId"].is_string() && first["revision"].is_string());
@@ -514,7 +516,7 @@ mod tests {
         server.tracker.shutdown().await;
     }
 
-    // r[verify tmux.pane.inspector]
+    // r[verify tmux.pane.inspector+2]
     #[tokio::test]
     async fn test_inspector_fallback_and_authorization() {
         let mut stub = TmuxStub::new();

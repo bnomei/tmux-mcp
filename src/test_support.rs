@@ -98,6 +98,10 @@ case "$cmd" in
       echo "${TMUX_STUB_ERROR_MSG:-wait-for failed}" 1>&2
       exit 1
     fi
+    if [ "$2" = ';' ] && [ "$3" = show-buffer ]; then
+      shift 2
+      exec "$0" -S "$socket" "$@"
+    fi
     ;;
   capture-pane)
     if [ -n "${TMUX_STUB_CAPTURE_LOG:-}" ]; then
@@ -137,6 +141,11 @@ case "$cmd" in
     fi
     ;;
   display-message)
+    if [ "$5" = ';' ] && [ "$6" = capture-pane ]; then
+      printf '%s\t@1\t%%1\t80\t24\talpha\n' "$3"
+      shift 5
+      exec "$0" -S "$socket" "$@"
+    fi
     format=""
     for arg in "$@"; do
       format="$arg"

@@ -268,15 +268,17 @@ impl CommandTracker {
     // only the probing cadence. Neither a timeout nor SSH failure proves exit.
     // r[impl tmux.command.uncertainty]
     async fn proof(&self, key: &PaneKey, secret: &str) -> Option<i32> {
-        let channel = tmux::wait_signal_name(secret);
-        let signal = tmux::wait_for_signal(&channel, key.socket.as_deref());
+        let signal = tmux::wait_for_exit(secret, key.socket.as_deref());
         tokio::pin!(signal);
         let mut waiting = true;
         let mut backoff = Duration::from_millis(100);
         loop {
             if waiting {
                 tokio::select! {
-                    _ = &mut signal => waiting = false,
+                    result = &mut signal => match result {
+                        Some(code) => return Some(code),
+                        None => waiting = false,
+                    },
                     _ = sleep(Duration::from_secs(30)) => (),
                 }
             }

@@ -84,8 +84,10 @@ The `session-handoff` prompt gives a bounded §Session Handoff for an authorized
 
 ### Pane Inspector
 
-r[tmux.pane.inspector]
+r[tmux.pane.inspector+2]
 Call `inspect-pane` with `{"paneId":"%4","lines":100}` to read the screen as plain text and JSON. Clients that support MCP Apps can also show the read-only §Pane Inspector (`ui://tmux/inspector.html`). It displays terminal content as literal text and never sends input.
+
+The header identifies Local or SSH and shows a short `serverId` shared by panes on the same tmux server for the life of this MCP process. It never exposes the configured SSH destination. The terminal scrolls within 15 rows. Each refresh replaces the tail (100 rows by default, up to 500 rows or 64 KiB, whichever comes first). Row numbers refer to that snapshot, not all of tmux history.
 
 | Light · Snapshot | Dark · Live |
 | :--- | :--- |

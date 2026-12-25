@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>Pane inspector</title>
+<title>tmux pane inspector</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -13,6 +13,9 @@
     --muted: var(--color-text-secondary, light-dark(#566577,#abb9ca));
     --line: var(--color-border-tertiary, light-dark(#dce2e9,#333d4a));
     --green: var(--color-text-success, light-dark(#007453,#58dbaf));
+    --blue: light-dark(#2454a0,#a0c5ff);
+    --chrome: color-mix(in srgb,var(--green) 9%,var(--paper));
+    --terminal: light-dark(#fffefa,#0e141b);
     --warn: var(--color-text-warning, light-dark(#94500b,#ffc07a));
     --mono: var(--font-mono, ui-monospace,monospace);
   }
@@ -22,12 +25,16 @@
   header,footer,li,nav,h1,button { display:flex; align-items:center; gap:8px }
   header,footer,li { padding:12px 16px; flex-wrap:wrap }
   header,footer { justify-content:space-between }
-  header { background:var(--soft); padding-block:10px }
-  header section { min-width:0; flex:1 1 110px; display:flex; align-items:center; flex-wrap:wrap; gap:2px 16px }
-  h1 { margin:0; font-size:14px; font-weight:650; letter-spacing:-.01em; overflow-wrap:anywhere }
+  header { background:var(--chrome); padding-block:10px; display:grid; grid-template-columns:1fr auto; gap:3px 8px }
+  header nav { grid-area:1/2/3/3 }
+  h1 { margin:0; font-size:15px; font-weight:650; letter-spacing:-.01em; overflow-wrap:anywhere }
   svg { flex:none; height:16px; width:16px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
-  h1 svg { color:var(--muted); width:18px; height:18px }
-  #context { color:var(--muted); font-size:12px; overflow-wrap:anywhere; text-wrap:balance }
+  h1 svg { color:var(--green); width:22px; height:22px; fill:currentColor; stroke:none }
+  h1 b { color:var(--green); font: bold 17px var(--mono); letter-spacing:-.04em }
+  #context { display:flex; flex-wrap:wrap; gap:2px 14px; color:var(--muted); font-size:12px; overflow-wrap:anywhere }
+  #context b { color:var(--green) }
+  #context b.remote { color:var(--blue) }
+  #context code { font:600 12px var(--mono); color:var(--ink) }
   #context:empty { display:none }
   button { cursor:pointer; color:inherit; font:inherit; background:transparent; border:1px solid var(--line); border-radius:var(--border-radius-md,8px); min-height:34px; justify-content:center; padding:5px 10px; font-weight:550 }
   button { transition:background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out }
@@ -53,9 +60,11 @@
     #refresh.turn svg { rotate:180deg }
   }
   /* Keep the vertical inset outside the scrollport so it never reveals a partial row. */
-  article { border-block:1px solid var(--line); padding-block:16px; background:light-dark(var(--paper),color-mix(in srgb,var(--paper) 74%,black)) }
+  article { border-block:1px solid var(--line); padding-block:16px; background:var(--terminal); color:light-dark(#182943,#e7f1ff) }
   article:has(pre[hidden]) { display:none }
   pre { margin:0; padding-inline:16px; font:14px/22px var(--mono); max-height:15lh; overflow:auto; tab-size:4; overscroll-behavior:contain }
+  /* Reserve the Live viewport once instead of resizing the host for every line. */
+  main:has(#live.live) pre { height:var(--live-height,15lh) }
   pre:focus-visible { outline-offset:-3px }
   pre, ol { scrollbar-color:var(--muted) transparent }
   ::selection { background:color-mix(in srgb,var(--green) 22%,var(--paper)); color:var(--ink) }
@@ -70,7 +79,8 @@
     @keyframes turn { to { transform:rotate(360deg) } }
   }
   #jump { margin:12px auto 0; color:var(--green); background:var(--paper) }
-  footer { font-size:12px; color:var(--muted); padding-block:7px; background:var(--soft) }
+  footer { font-size:12px; color:var(--muted); padding-block:7px; background:var(--chrome); gap:4px 16px }
+  #range { font-variant-numeric:tabular-nums; color:var(--ink) }
   #age, time { font-variant-numeric:tabular-nums; white-space:nowrap }
   #age, #mode { display:flex; align-items:center; gap:6px }
   #age { margin-left:auto }
@@ -78,22 +88,28 @@
   #mode::before { content:''; width:6px; height:6px; border:1px solid currentColor; border-radius:50% }
   #mode.live { color:var(--green) }
   #mode.live::before { background:currentColor }
-  #state:empty { display:none }
+  #state:empty, #range:empty, #omitted:empty { display:none }
+  #state.warn { font-weight:700 }
   .warn, strong.warn { color:var(--warn) }
   ol { margin:0; padding:0; max-height:11rem; overflow:auto }
   li { padding-block:3px; border-top:1px solid var(--line); color:var(--muted); font-size:12px }
-  strong { font-weight:550; color:var(--green); margin-right:auto; overflow-wrap:anywhere }
-  strong.waiting { color:var(--muted) }
+  strong { display:flex; align-items:center; gap:7px; font-weight:700; color:var(--green); margin-right:auto; overflow-wrap:anywhere }
+  strong.waiting { color:var(--blue); font-weight:550 }
+  strong:not(.waiting,.warn) svg { fill:currentColor }
+  li:has(.warn) { background:color-mix(in srgb,var(--warn) 8%,var(--paper)) }
   li button { color:var(--muted); font:12px var(--mono); border:0; min-height:28px; padding:3px 5px; overflow-wrap:anywhere }
   li button span { min-width:8ch; user-select:all }
   li [role=status] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
   li button.copied { color:var(--green) }
   li button:not(.copied) .check, li button.copied .sheets { display:none }
-  @media(max-width:450px) { header,footer,li,#notice,pre { padding-inline:12px } nav { gap:5px } article { padding-block:12px } pre { font-size:13px } }
+  @media(max-width:640px) { header nav { grid-row:1 } #context { grid-column:1/-1 } }
+  @media(max-width:450px) { header,footer,li,#notice,pre { padding-inline:12px } nav { gap:5px } article { padding-block:12px } pre { font-size:13px } #live { min-width:74px; padding-inline:6px } h1 { gap:5px; font-size:14px } }
+  @media(max-width:290px) { header { display:flex } }
 </style>
 <main>
   <header>
-    <section><h1><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg><span>Pane inspector</span></h1><div id="context"></div></section>
+    <h1><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 5q0-2 2-2h8v13H1zm12-2h8q2 0 2 2v3H13zm0 7h10v6H13zM1 18h22v1q0 2-2 2H3q-2 0-2-2z"/></svg><b>tmux</b><span>Pane inspector</span></h1>
+    <div id="context"></div>
     <nav aria-label="Output controls">
       <button id="refresh" aria-label="Refresh" title="Refresh" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9.3 9.3 0 0 1 16-4l2 3m0-6v6h-6M21 14A9.3 9.3 0 0 1 5 18l-2-3m0 6v-6h6"/></svg>
@@ -104,12 +120,12 @@
       </button>
     </nav>
   </header>
-  <article><pre hidden tabindex="0" role="region" aria-label="Pane output"></pre><button hidden id="jump"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13m-6-6 6 6 6-6M5 21h14"/></svg><span>Jump to latest</span></button></article>
+  <article><pre hidden tabindex="0" role="region" aria-label="Pane output" aria-describedby="range omitted"></pre><button hidden id="jump"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13m-6-6 6 6 6-6M5 21h14"/></svg><span>Jump to latest</span></button></article>
   <div id="notice" role="status" data-kind="loading">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"/></svg>
     <div><b>Loading pane…</b><p id="hint"></p></div>
   </div>
-  <footer hidden><span id="state" role="status"></span><span id="age"><span id="mode"></span><span id="elapsed"></span></span></footer>
+  <footer hidden><span id="range"></span><span id="omitted" class="warn"></span><span id="state" role="status"></span><span id="age"><span id="mode"></span><span id="elapsed"></span></span></footer>
   <ol aria-label="Tracked commands"></ol>
 </main>
 <script>
@@ -179,6 +195,15 @@
     }
   }
   const ticker = setInterval(clock, 1000);
+  // Describe the displayed capture, not a newer one waiting behind Jump to latest.
+  function range() {
+    const height = parseFloat(getComputedStyle(output).lineHeight);
+    const rows = Math.round(output.scrollHeight / height);
+    const first = Math.floor(output.scrollTop / height) + 1;
+    const last = Math.min(rows, Math.ceil((output.scrollTop + output.clientHeight) / height));
+    const label = output.scrollHeight > output.clientHeight ? `Rows ${first}–${last} of ${rows}` : '';
+    if ($('#range').textContent !== label) $('#range').textContent = label;
+  }
   function follow() {
     following = true;
     jump.hidden = true;
@@ -187,10 +212,13 @@
     output.hidden = !output.textContent;
     output.scrollLeft = 0;
     output.scrollTop = output.scrollHeight;
+    $('#omitted').textContent = snapshot?.truncated ? 'Earlier output omitted' : '';
+    range();
     clock();
     if (snapshot && output.hidden) controls();
   }
   output.onscroll = () => {
+    range();
     const latest = output.scrollLeft === 0 && output.scrollHeight - output.scrollTop - output.clientHeight < 3;
     if (latest === following) return;
     if (latest) return follow();
@@ -204,9 +232,23 @@
     $('footer').hidden = true;
     state.textContent = '';
     context.textContent = '';
-    context.title = '';
     queue.replaceChildren();
     follow();
+  }
+  function showContext(data) {
+    const route = document.createElement('b');
+    route.textContent = data.remote ? 'SSH' : 'Local';
+    route.classList.toggle('remote', !!data.remote);
+    context.replaceChildren(route);
+    const socket = args?.socket?.split('/').pop();
+    for (const [label, value] of [['Server',data.serverId], ['Socket',socket], ['Session',data.sessionId], ['Window',data.windowId]]) {
+      if (!value) continue;
+      const field = document.createElement('span'), code = document.createElement('code');
+      code.textContent = value;
+      field.append(label + '\u00a0', code);
+      context.append(field);
+    }
+    context.append(`${data.width}\u00a0×\u00a0${data.height}`);
   }
   function showQueue(items) {
     let position = 0;
@@ -219,7 +261,7 @@
       if (!row) {
         row = document.createElement('li');
         row.dataset.id = id;
-        row.innerHTML = `<strong></strong><time></time><button><span></span>
+        row.innerHTML = `<strong><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg><span></span></strong><time></time><button><span></span>
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <g class="sheets"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1"/></g>
             <path class="check" d="m4 12 5 5L20 6"/>
@@ -228,9 +270,11 @@
       if (queue.children[index] !== row) queue.insertBefore(row, queue.children[index] || null);
       const [phase,time,copy,feedback] = row.children;
       const labels = {launching:'Starting', executing:'Running', interrupt_pending:'Interrupt pending', collecting_output:'Collecting output', outcome_unknown:'Outcome unknown'};
-      phase.textContent = item.phase === 'queued' ? `Queued · ${++position}` : (labels[item.phase] || item.phase.replaceAll('_',' '));
-      if (item.overdue) phase.textContent += ' · Overdue';
+      const name = item.phase === 'queued' ? `Queued · ${++position}` : (labels[item.phase] || item.phase.replaceAll('_',' '));
+      phase.lastElementChild.textContent = name + (item.overdue ? ' · Overdue' : '');
       phase.className = item.overdue || ['interrupt_pending','outcome_unknown'].includes(item.phase) ? 'warn' : item.phase === 'queued' ? 'waiting' : '';
+      phase.querySelector('path').setAttribute('d', phase.className === 'warn' ? 'M12 2 1 21h22ZM12 9v5m0 3v.2' :
+        phase.className === 'waiting' ? 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l4 2' : 'M6 4v16l13-8Z');
       time.dataset.ms = item.elapsedMs;
       time.hidden = item.phase === 'outcome_unknown';
       if (!copy.onclick) {
@@ -314,18 +358,15 @@
       snapshot = data;
       measured = received;
       target = data.targetId;
-      const socket = args?.socket?.split('/').pop();
-      context.textContent = [data.remote && 'SSH',socket,data.sessionId && `Session\u00a0${data.sessionId}`,data.windowId && `Window\u00a0${data.windowId}`,`${data.width}\u00a0×\u00a0${data.height}`].filter(Boolean).join(' / ');
-      context.title = context.textContent;
+      if (!previous || ['remote','serverId','sessionId','windowId','width','height'].some(key => previous[key] !== data[key])) showContext(data);
       $('footer').hidden = false;
       notice.hidden = true;
-      if (following && output.textContent !== data.text) follow();
-      else if (output.textContent !== data.text) jump.lastElementChild.textContent = 'New output · Jump to latest';
+      if (following && (output.textContent !== data.text || previous?.truncated !== data.truncated)) follow();
+      else if (!following) jump.lastElementChild.textContent = output.textContent !== data.text ? 'New output · Jump to latest' : 'Jump to latest';
       showQueue(data.queue || []);
-      state.className = data.blocked || data.truncated ? 'warn' : '';
+      state.className = data.blocked ? 'warn' : '';
       const status = data.blocked ? 'Blocked · outcome unknown' : !data.queue ? 'Queue unavailable' : !data.queue.length ? 'No tracked commands' : `${data.queue.length} tracked`;
-      const summary = data.truncated ? `Earlier output omitted · ${status}` : status;
-      if (state.textContent !== summary) state.textContent = summary;
+      if (state.textContent !== status) state.textContent = status;
     }
     clock();
     controls();
@@ -372,6 +413,7 @@
       theme(rpc.params);
     } else if (ready && rpc.method === 'ui/notifications/tool-input') {
       args = rpc.params.arguments;
+      output.style.setProperty('--live-height', `${Math.min(15, args.lines || 100)}lh`);
       playing = false;
       pending = null;
       target = args.targetId;

@@ -746,6 +746,66 @@ pub(crate) async fn session_windows(
         .collect()
 }
 
+pub(crate) struct PaneCapture {
+    pub window_id: String,
+    pub session_id: String,
+    pub session_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub text: String,
+}
+
+/// Collect geometry and the screen in a single tmux client. Only the first
+/// line is metadata; tabs and header-like text in the pane are ordinary data.
+pub(crate) async fn inspect_capture(
+    pane: &str,
+    lines: u32,
+    socket: Option<&str>,
+) -> Result<PaneCapture> {
+    let format =
+        "#{pane_id}\t#{window_id}\t#{session_id}\t#{pane_width}\t#{pane_height}\t#{session_name}";
+    let mut raw = execute_tmux_with_socket(
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            format,
+            ";",
+            "capture-pane",
+            "-p",
+            "-t",
+            pane,
+            "-S",
+            &format!("-{lines}"),
+            "-E",
+            "-",
+        ],
+        socket,
+    )
+    .await?;
+    let malformed = || Error::Parse {
+        message: "invalid pane capture header".into(),
+    };
+    let (header, _) = raw.split_once('\n').ok_or_else(malformed)?;
+    let fields: Vec<_> = header.split('\t').collect();
+    let [id, window, session, width, height, name] = fields.as_slice() else {
+        return Err(malformed());
+    };
+    if *id != pane || session.is_empty() || name.is_empty() {
+        return Err(malformed());
+    }
+    let capture = PaneCapture {
+        window_id: (*window).into(),
+        session_id: (*session).into(),
+        session_name: (*name).into(),
+        width: width.parse().map_err(|_| malformed())?,
+        height: height.parse().map_err(|_| malformed())?,
+        text: raw.split_off(header.len() + 1),
+    };
+    Ok(capture)
+}
+
 /// Capture untrusted screen and scrollback text, not a particular command's output.
 /// Either explicit bound overrides `lines`; otherwise capture up to `lines`
 /// history rows (default 200) plus the visible screen. `colors` retains escapes.
@@ -2464,6 +2524,28 @@ pub async fn wait_for_signal(channel: &str, socket: Option<&str>) -> Result<()> 
             },
         })
     }
+}
+
+/// A successful wait alone is not exit proof. Read the private buffer in the
+/// same client, leaving it intact for recovery if the connection drops.
+pub(crate) async fn wait_for_exit(secret: &str, socket: Option<&str>) -> Option<i32> {
+    let channel = wait_signal_name(secret);
+    let buffer = exit_code_buffer_name(secret);
+    let command = build_tmux_command(
+        &["wait-for", &channel, ";", "show-buffer", "-b", &buffer],
+        socket,
+    )
+    .ok()?;
+    let output = process::wait_for_signal(command).await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse::<u8>()
+        .ok()
+        .map(i32::from)
 }
 
 /// Read a private exit-code buffer written by a tracked command wrapper.
