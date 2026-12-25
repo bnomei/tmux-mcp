@@ -422,6 +422,16 @@ pub struct GetCommandResultInput {
     pub socket: Option<String>,
 }
 
+/// `cancel-command`: dequeue a queued command or interrupt a running one.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CancelCommandInput {
+    /// Command id returned by `execute-command`.
+    #[serde(rename = "commandId")]
+    pub command_id: String,
+    /// Per-call tmux socket path. Prefer a unique per-agent socket for isolation.
+    pub socket: Option<String>,
+}
+
 /// `rename-window` args.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RenameWindowInput {
@@ -2132,6 +2142,69 @@ impl TmuxMcpServer {
         }
     }
 
+    async fn command_socket(
+        &self,
+        id: &str,
+        requested: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let socket = tmux::resolve_socket(requested);
+        self.policy
+            .check_socket(socket.as_deref())
+            .map_err(|e| e.to_string())?;
+        let cmd = self
+            .tracker
+            .get_command(id)
+            .await
+            .ok_or_else(|| format!("Command not found: {id}"))?;
+        if socket != cmd.socket {
+            let label = if requested.is_some_and(|s| !s.is_empty()) {
+                "Socket override"
+            } else {
+                "Socket"
+            };
+            return Err(format!(
+                "{label} does not match recorded socket for command {id}"
+            ));
+        }
+        self.policy
+            .check_pane(&cmd.pane_id)
+            .map_err(|e| format!("Access denied: {e}"))?;
+        self.enforce_session_for_pane(&cmd.pane_id, socket.as_deref())
+            .await
+            .map_err(|e| format!("Access denied: {e}"))?;
+        Ok(socket)
+    }
+
+    #[tool(
+        name = "cancel-command",
+        description = "Cancel a queued command by commandId or request Ctrl-C for a tracked foreground job. A running snapshot means the request is pending. Wait for the command resource or get-command-result before assuming cancellation. Raw and noEnter commands cannot be cancelled.",
+        annotations(open_world_hint = true, destructive_hint = true),
+        output_schema = rmcp::handler::server::common::schema_for_type::<GetCommandResultOutput>()
+    )]
+    async fn cancel_command(
+        &self,
+        input: Parameters<CancelCommandInput>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.policy.check_tool("cancel-command") {
+            return Ok(CallToolResult::error(vec![Content::text(e.to_string())]));
+        }
+        let id = &input.0.command_id;
+        if let Err(e) = self.command_socket(id, input.0.socket.as_deref()).await {
+            return Ok(CallToolResult::error(vec![Content::text(e)]));
+        }
+        match self.tracker.cancel_command(id).await {
+            Ok(Some(cmd)) => Ok(structured_output(&CommandSnapshot::from_execution(
+                &cmd, None,
+            ))),
+            Ok(None) => Ok(CallToolResult::error(vec![Content::text(format!(
+                "Command not found: {id}"
+            ))])),
+            Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
+                "Error cancelling command: {e}"
+            ))])),
+        }
+    }
+
     #[tool(
         name = "get-command-result",
         description = "Get status/output of a tracked command by ID (CommandSnapshot JSON). Prefer resources/subscribe + read for async completion; use waitMs to block until terminal or timeout without inventing poll loops. Timeout leaves the command running.",
@@ -2145,53 +2218,13 @@ impl TmuxMcpServer {
         if let Err(e) = self.policy.check_tool("get-command-result") {
             return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
         }
-        let requested_override = input.0.socket.as_deref().filter(|s| !s.is_empty());
-        let socket = tmux::resolve_socket(requested_override);
-        if let Err(e) = self.policy.check_socket(socket.as_deref()) {
-            return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
-        }
-        if let Some(cmd) = self.tracker.get_command(&input.0.command_id).await {
-            let recorded = cmd.socket.as_deref();
-            match (requested_override, recorded) {
-                (Some(requested), Some(recorded)) if requested != recorded => {
-                    return Ok(CallToolResult::error(vec![Content::text(format!(
-                        "Socket override does not match recorded socket for command {}",
-                        input.0.command_id
-                    ))]));
-                }
-                (Some(_), None) => {
-                    return Ok(CallToolResult::error(vec![Content::text(format!(
-                        "Socket override is not allowed for command {}",
-                        input.0.command_id
-                    ))]));
-                }
-                (None, Some(recorded)) if socket.as_deref() != Some(recorded) => {
-                    return Ok(CallToolResult::error(vec![Content::text(format!(
-                        "Socket does not match recorded socket for command {}",
-                        input.0.command_id
-                    ))]));
-                }
-                _ => {}
-            }
-            if let Err(e) = self.policy.check_pane(&cmd.pane_id) {
-                return Ok(CallToolResult::error(vec![Content::text(format!(
-                    "Access denied: {e}"
-                ))]));
-            }
-            if let Err(e) = self
-                .enforce_session_for_pane(&cmd.pane_id, socket.as_deref())
-                .await
-            {
-                return Ok(CallToolResult::error(vec![Content::text(format!(
-                    "Access denied: {e}"
-                ))]));
-            }
-        } else {
-            return Ok(CallToolResult::error(vec![Content::text(format!(
-                "Command not found: {}",
-                input.0.command_id
-            ))]));
-        }
+        let socket = match self
+            .command_socket(&input.0.command_id, input.0.socket.as_deref())
+            .await
+        {
+            Ok(socket) => socket,
+            Err(e) => return Ok(CallToolResult::error(vec![Content::text(e)])),
+        };
 
         let wait_ms = input.0.wait_ms.unwrap_or(0);
         let (cmd, wait_timed_out) = if wait_ms > 0 {
@@ -4679,6 +4712,83 @@ mod tests {
 
         assert_eq!(result.is_error, Some(true));
         assert!(first_text(&result).contains("send-cancel"));
+    }
+
+    #[tokio::test]
+    async fn cancel_command_not_found() {
+        let _stub = TmuxStub::new();
+        let server = server_default();
+        let result = server
+            .cancel_command(Parameters(CancelCommandInput {
+                command_id: "missing-id".into(),
+                socket: None,
+            }))
+            .await
+            .expect("cancel");
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("Command not found"));
+    }
+
+    #[tokio::test]
+    async fn cancel_command_denied_by_policy() {
+        let _stub = TmuxStub::new();
+        let server = server_with_policy("[security]\nallow_execute_command = false\n");
+        let result = server
+            .cancel_command(Parameters(CancelCommandInput {
+                command_id: "any".into(),
+                socket: None,
+            }))
+            .await
+            .expect("cancel");
+        assert_eq!(result.is_error, Some(true));
+        assert!(first_text(&result).contains("not allowed"));
+    }
+
+    #[tokio::test]
+    async fn cancel_command_queued_snapshot_is_cancelled() {
+        let mut stub = TmuxStub::new();
+        stub.set_var("TMUX_STUB_WAIT_FOR_SLEEP_SECS", "3");
+        let server = server_default();
+
+        server
+            .tracker
+            .execute_command("%1", "sleep 3", false, false, None, None)
+            .await
+            .expect("first execute");
+        let queued_id = server
+            .tracker
+            .execute_command("%1", "echo later", false, false, None, None)
+            .await
+            .expect("second execute");
+
+        let denied = server
+            .cancel_command(Parameters(CancelCommandInput {
+                command_id: queued_id.clone(),
+                socket: Some("/tmp/other.sock".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied.is_error, Some(true));
+        assert_eq!(
+            server.tracker.get_command(&queued_id).await.unwrap().status,
+            CommandStatus::Queued
+        );
+
+        let result = server
+            .cancel_command(Parameters(CancelCommandInput {
+                command_id: queued_id.clone(),
+                socket: None,
+            }))
+            .await
+            .expect("cancel");
+        assert_eq!(result.is_error, Some(false));
+        let snapshot: Value = serde_json::from_str(&first_text(&result)).unwrap();
+        assert_eq!(snapshot["commandId"], queued_id);
+        assert_eq!(snapshot["status"], "cancelled");
+        assert_eq!(
+            server.tracker.get_command(&queued_id).await.unwrap().status,
+            CommandStatus::Cancelled
+        );
     }
 
     #[tokio::test]

@@ -167,6 +167,10 @@ const TOOL_MANIFEST: &[ToolManifestEntry] = &[
         groups: &["execute", "read"],
     },
     ToolManifestEntry {
+        name: "cancel-command",
+        groups: &["execute"],
+    },
+    ToolManifestEntry {
         name: "get-current-session",
         groups: &["list", "read"],
     },
@@ -458,7 +462,7 @@ pub struct SecurityConfig {
     /// Master switch; when false every check short-circuits to allow.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Gates `execute-command` and `get-command-result`.
+    /// Gates `execute-command`, `get-command-result`, and `cancel-command`.
     #[serde(default = "default_true")]
     pub allow_execute_command: bool,
     /// Gates `rawMode` on `execute-command` (tracked wrappers skipped).
@@ -632,7 +636,9 @@ impl SecurityPolicy {
         }
 
         let allowed = match tool_name {
-            "execute-command" | "get-command-result" => self.config.allow_execute_command,
+            "execute-command" | "get-command-result" | "cancel-command" => {
+                self.config.allow_execute_command
+            }
             "send-keys" | "send-hex" | "paste-text" | "send-cancel" | "send-eof"
             | "send-escape" | "send-enter" | "send-tab" | "send-backspace" | "send-up"
             | "send-down" | "send-left" | "send-right" | "send-page-up" | "send-page-down"
