@@ -259,7 +259,7 @@ pub enum ShellType {
 
 /// Lifecycle status of a tracked command execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum CommandStatus {
     /// Accepted but waiting for the pane's tracked-command queue head.
     Queued,
@@ -269,7 +269,7 @@ pub enum CommandStatus {
     Completed,
     /// Side channel reported non-zero exit code.
     Failed,
-    /// Dequeued before launch or interrupted with exit 130 or a return to the shell.
+    /// Dequeued before launch or interrupted with a shell-reported exit 130.
     Cancelled,
     /// Side channel lost, send failure after accept, or tracking deadline exceeded.
     TrackingError,
@@ -284,7 +284,7 @@ impl CommandStatus {
         )
     }
 
-    /// Wire string for tools/resources (lowercase serde name).
+    /// Wire string for tools/resources (snake_case serde name).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -412,6 +412,14 @@ pub struct CommandExecution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracking_error_has_the_documented_wire_name() {
+        assert_eq!(
+            serde_json::to_value(CommandStatus::TrackingError).unwrap(),
+            "tracking_error"
+        );
+    }
 
     #[test]
     fn command_snapshot_preserves_output_capture_completeness() {

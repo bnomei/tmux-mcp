@@ -469,6 +469,11 @@ async fn test_execute_command_tracking() {
 #[rstest::rstest]
 #[case("sleep 300", CommandStatus::Cancelled)]
 #[case("sh -c 'trap \"\" INT; exec sleep 2'", CommandStatus::Completed)]
+// Bash is in the foreground during read, but the command still owns stdin.
+#[case(
+    "sh -c 'trap \"\" INT; exec sleep 1'; read -r -t 1 response; test -z \"$response\"",
+    CommandStatus::Completed
+)]
 #[case("sh -c 'trap \"\" INT; exec sleep 300'", CommandStatus::TrackingError)]
 #[tokio::test]
 async fn test_cancel_command_interrupts_running(
@@ -581,8 +586,8 @@ async fn test_cancel_command_interrupts_running(
     assert_eq!(cmd.status, expected, "{:?}", cmd.reason);
     if expected == CommandStatus::Completed {
         assert_eq!(cmd.exit_code, Some(0));
-    } else {
-        assert!(matches!(cmd.exit_code, None | Some(130)));
+    } else if expected == CommandStatus::Cancelled {
+        assert_eq!(cmd.exit_code, Some(130));
     }
 
     // Only dispatch the queued work if the foreground job relinquished the pane.
@@ -593,11 +598,25 @@ async fn test_cancel_command_interrupts_running(
         .expect("found");
     assert!(!timed_out);
     if expected == CommandStatus::TrackingError {
+        let fresh = tracker
+            .execute_command(
+                pane_id,
+                "echo fresh-check",
+                false,
+                false,
+                None,
+                socket_owned,
+            )
+            .await;
+        assert!(
+            fresh.is_err(),
+            "accepted new work on a busy pane: {fresh:?}"
+        );
         let pane = tmux::capture_pane(pane_id, None, false, None, None, false, socket_opt)
             .await
             .unwrap();
         assert!(
-            !pane.contains("after-cancel"),
+            !pane.contains("after-cancel") && !pane.contains("fresh-check"),
             "follow-up reached the busy pane: {pane}"
         );
     }

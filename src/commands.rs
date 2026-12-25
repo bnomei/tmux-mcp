@@ -2,8 +2,8 @@
 //!
 //! `CommandTracker` queues tracked commands per pane, wraps them with optional
 //! START/DONE debug markers plus a private tmux exit-code side channel
-//! (`set-buffer` + `wait-for`). Interrupted shells can skip the epilogue;
-//! observe foreground handoff in tmux, never markers in pane scrollback.
+//! (`set-buffer` + `wait-for`). Only the shell reports completion, including
+//! when Ctrl-C skips the usual epilogue.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -151,7 +151,6 @@ impl Default for TrackingConfig {
     }
 }
 
-#[derive(Clone)]
 struct QueuedLaunch {
     command_id: String,
     pane_id: String,
@@ -160,6 +159,14 @@ struct QueuedLaunch {
     socket: Option<String>,
     secret: String,
 }
+
+enum PaneSlot {
+    Running(String),
+    // Survives command record eviction. Only purging the pane releases it.
+    Unconfirmed,
+}
+
+type PaneSlots = Arc<RwLock<HashMap<String, PaneSlot>>>;
 
 /// In-process registry of queued, running, and recently completed pane commands.
 ///
@@ -173,8 +180,8 @@ pub struct CommandTracker {
     interrupts: Interrupts,
     /// `socket|pane_id` → queued tracked launches waiting for the running slot.
     pane_queues: Arc<RwLock<HashMap<String, VecDeque<QueuedLaunch>>>>,
-    /// `socket|pane_id` → currently running tracked command id.
-    pane_running: Arc<RwLock<HashMap<String, String>>>,
+    /// `socket|pane_id` → current owner or an unconfirmed interrupt.
+    pane_running: PaneSlots,
     /// Process-default shell dialect; pane `current_command` may override at wrap time.
     shell_type: ShellType,
     tracking: TrackingConfig,
@@ -293,11 +300,42 @@ impl CommandTracker {
             tracking_disabled,
         };
 
-        {
+        let launch = {
             let mut commands = self.active_commands.write().await;
+            let key = Self::pane_key(pane_id, resolved_socket.as_deref());
+            let mut running = self.pane_running.write().await;
+            if matches!(running.get(&key), Some(PaneSlot::Unconfirmed)) {
+                return Err(Error::InvalidArgument {
+                    message: "previous interrupt unconfirmed; use a new pane".into(),
+                });
+            }
+            let mut launch = None;
+            if !tracking_disabled {
+                let next = QueuedLaunch {
+                    command_id: command_id.clone(),
+                    pane_id: pane_id.to_string(),
+                    command: command.to_string(),
+                    delay_ms,
+                    socket: resolved_socket.clone(),
+                    secret: Uuid::new_v4().simple().to_string(),
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) = running.entry(key.clone())
+                {
+                    slot.insert(PaneSlot::Running(command_id.clone()));
+                    launch = Some(next);
+                } else {
+                    self.pane_queues
+                        .write()
+                        .await
+                        .entry(key)
+                        .or_default()
+                        .push_back(next);
+                }
+            }
             commands.insert(command_id.clone(), execution.clone());
-        }
-        self.emit(CommandEventKind::Created, &execution);
+            self.emit(CommandEventKind::Created, &execution);
+            launch
+        };
         self.cleanup_completed().await;
 
         if tracking_disabled {
@@ -310,35 +348,7 @@ impl CommandTracker {
                 &command_id,
             )
             .await?;
-            return Ok(command_id);
-        }
-
-        let key = Self::pane_key(pane_id, resolved_socket.as_deref());
-        let launch = QueuedLaunch {
-            command_id: command_id.clone(),
-            pane_id: pane_id.to_string(),
-            command: command.to_string(),
-            delay_ms,
-            socket: resolved_socket.clone(),
-            secret: Uuid::new_v4().simple().to_string(),
-        };
-
-        let start_now = {
-            let mut running = self.pane_running.write().await;
-            match running.entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(_) => {
-                    let mut queues = self.pane_queues.write().await;
-                    queues.entry(key).or_default().push_back(launch.clone());
-                    false
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(command_id.clone());
-                    true
-                }
-            }
-        };
-
-        if start_now {
+        } else if let Some(launch) = launch {
             self.start_tracked_launch(launch).await?;
         }
 
@@ -674,7 +684,7 @@ async fn run_tracked_launch(
     active_commands: Arc<RwLock<HashMap<String, CommandExecution>>>,
     interrupts: Interrupts,
     pane_queues: Arc<RwLock<HashMap<String, VecDeque<QueuedLaunch>>>>,
-    pane_running: Arc<RwLock<HashMap<String, String>>>,
+    pane_running: PaneSlots,
     events: broadcast::Sender<CommandEvent>,
     notify: Arc<Notify>,
     tracking: TrackingConfig,
@@ -719,6 +729,7 @@ async fn run_tracked_launch(
     let Some(exec) = running_snapshot else {
         // Release the pane slot and advance the queue without dispatching.
         spawn_advance_queue(
+            command_id,
             active_commands,
             interrupts,
             pane_queues,
@@ -763,6 +774,7 @@ async fn run_tracked_launch(
         }
         notify.notify_waiters();
         spawn_advance_queue(
+            command_id,
             active_commands,
             interrupts,
             pane_queues,
@@ -806,7 +818,7 @@ fn spawn_side_channel_watcher(
     mut requests: mpsc::Receiver<InterruptRequest>,
     initial: Option<crate::types::PaneInfo>,
     pane_queues: Arc<RwLock<HashMap<String, VecDeque<QueuedLaunch>>>>,
-    pane_running: Arc<RwLock<HashMap<String, String>>>,
+    pane_running: PaneSlots,
     events: broadcast::Sender<CommandEvent>,
     notify: Arc<Notify>,
     tracking: TrackingConfig,
@@ -825,35 +837,14 @@ fn spawn_side_channel_watcher(
                 && shell_type_for_pane_command(ShellType::Unknown, &info.current_command)
                     != ShellType::Unknown
         });
-        // Ctrl-C can abort the shell's entire line, including the exit report.
-        // Require successive observations to exclude a transient shell handoff.
-        let returned_to_shell = async {
-            let mut seen = false;
-            loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let returned = tmux::pane_info(&pane_id, socket.as_deref())
-                    .await
-                    .is_ok_and(|info| {
-                        shell.as_ref().is_some_and(|original| {
-                            original.pid == info.pid
-                                && original.current_command == info.current_command
-                        })
-                    });
-                if returned && seen {
-                    return;
-                }
-                seen = returned;
-            }
-        };
         let wait_result = {
             let wait =
                 tokio::time::timeout(deadline, tmux::wait_for_signal(&channel, socket.as_deref()));
-            tokio::pin!(wait, returned_to_shell);
+            tokio::pin!(wait);
             loop {
                 let reply = tokio::select! {
                     biased;
-                    result = &mut wait => break Some(result),
-                    () = &mut returned_to_shell, if interrupted => break None,
+                    result = &mut wait => break result,
                     Some(reply) = requests.recv() => reply,
                 };
                 if interrupted {
@@ -864,7 +855,7 @@ fn spawn_side_channel_watcher(
                 }
                 let current = tokio::select! {
                     biased;
-                    result = &mut wait => break Some(result),
+                    result = &mut wait => break result,
                     info = tmux::pane_info(&pane_id, socket.as_deref()) => info,
                 };
                 let result = match current {
@@ -908,14 +899,7 @@ fn spawn_side_channel_watcher(
         };
 
         let (status, exit_code, reason, final_capture) = match wait_result {
-            None => (
-                CommandStatus::Cancelled,
-                None,
-                Some("foreground returned to shell after interrupt".into()),
-                false,
-            ),
-            Some(Ok(Ok(()))) => match tmux::read_exit_code_buffer(&secret, socket.as_deref()).await
-            {
+            Ok(Ok(())) => match tmux::read_exit_code_buffer(&secret, socket.as_deref()).await {
                 Ok(130) if interrupted => (
                     CommandStatus::Cancelled,
                     Some(130),
@@ -939,13 +923,13 @@ fn spawn_side_channel_watcher(
                     true,
                 ),
             },
-            Some(Ok(Err(e))) => (
+            Ok(Err(e)) => (
                 CommandStatus::TrackingError,
                 None,
                 Some(format!("wait-for failed: {e}")),
                 false,
             ),
-            Some(Err(_)) => (
+            Err(_) => (
                 CommandStatus::TrackingError,
                 None,
                 Some("tracking deadline exceeded waiting for side channel".to_string()),
@@ -963,8 +947,8 @@ fn spawn_side_channel_watcher(
                 // that may still own the terminal. Fail pending work unsent.
                 let key = CommandTracker::pane_key(&pane_id, socket.as_deref());
                 let mut running = pane_running.write().await;
-                if running.get(&key) == Some(&command_id) {
-                    running.remove(&key);
+                if matches!(running.get(&key), Some(PaneSlot::Running(id)) if id == &command_id) {
+                    running.insert(key.clone(), PaneSlot::Unconfirmed);
                     let pending = pane_queues.write().await.remove(&key).unwrap_or_default();
                     for launch in pending {
                         let Some(queued) = commands.get_mut(&launch.command_id) else {
@@ -1012,6 +996,7 @@ fn spawn_side_channel_watcher(
         drop(requests);
         if !unconfirmed {
             spawn_advance_queue(
+                command_id.clone(),
                 Arc::clone(&active_commands),
                 Arc::clone(&interrupts),
                 pane_queues,
@@ -1073,10 +1058,11 @@ fn spawn_side_channel_watcher(
 /// Pop the next queued launch for a pane and spawn `run_tracked_launch` (non-async to break cycles).
 #[allow(clippy::too_many_arguments)]
 fn spawn_advance_queue(
+    owner: String,
     active_commands: Arc<RwLock<HashMap<String, CommandExecution>>>,
     interrupts: Interrupts,
     pane_queues: Arc<RwLock<HashMap<String, VecDeque<QueuedLaunch>>>>,
-    pane_running: Arc<RwLock<HashMap<String, String>>>,
+    pane_running: PaneSlots,
     events: broadcast::Sender<CommandEvent>,
     notify: Arc<Notify>,
     tracking: TrackingConfig,
@@ -1088,11 +1074,14 @@ fn spawn_advance_queue(
         let key = CommandTracker::pane_key(&pane_id, socket.as_deref());
         let next = {
             let mut running = pane_running.write().await;
+            if !matches!(running.get(&key), Some(PaneSlot::Running(id)) if id == &owner) {
+                return;
+            }
             running.remove(&key);
             let mut queues = pane_queues.write().await;
             let next = queues.get_mut(&key).and_then(|q| q.pop_front());
             if let Some(ref n) = next {
-                running.insert(key.clone(), n.command_id.clone());
+                running.insert(key.clone(), PaneSlot::Running(n.command_id.clone()));
             }
             if queues.get(&key).is_some_and(|q| q.is_empty()) {
                 queues.remove(&key);
@@ -1270,18 +1259,39 @@ fn wrap_tracked_command_side_channel(
     let buf_q = tmux::shell_single_quote(&buf);
     let chan_q = tmux::shell_single_quote(&channel);
 
-    match shell {
-        ShellType::Fish => {
-            format!(
-                "echo \"{start_marker}\"; {command} ; set __tmux_mcp_ec $status; {tmux_bin} set-buffer -b {buf_q} -- $__tmux_mcp_ec; {tmux_bin} wait-for -S {chan_q}; echo \"{END_MARKER_PREFIX}{command_id}_$__tmux_mcp_ec\""
-            )
-        }
-        ShellType::Bash | ShellType::Zsh | ShellType::Unknown => {
-            format!(
-                "echo \"{start_marker}\"; {command} ; __tmux_mcp_ec=$?; {tmux_bin} set-buffer -b {buf_q} -- \"$__tmux_mcp_ec\"; {tmux_bin} wait-for -S {chan_q}; echo \"{END_MARKER_PREFIX}{command_id}_$__tmux_mcp_ec\""
-            )
-        }
+    // The normal epilogue disarms its own fallback. If Ctrl-C aborts the
+    // whole input line, the shell calls it instead at the next prompt. Keep
+    // the payload at top level so cd, exports and shell options persist.
+    let done = format!("__tmux_mcp_done_{secret}");
+    let report = format!(
+        r#"{tmux_bin} set-buffer -b {buf_q} -- "$__tmux_mcp_ec"; {tmux_bin} wait-for -S {chan_q}; echo "{END_MARKER_PREFIX}{command_id}_$__tmux_mcp_ec""#
+    );
+    if *shell == ShellType::Fish {
+        return format!(
+            r#"function {done} --on-event fish_postexec; set -l __tmux_mcp_ec $status; functions -e {done}; {report}; end; echo "{start_marker}"; {command} ; {done}"#
+        );
     }
+    let (install, remove) = if *shell == ShellType::Zsh {
+        (
+            format!(r#"precmd_functions=({done} "${{precmd_functions[@]}}")"#),
+            format!(r#"precmd_functions=("${{(@)precmd_functions:#{done}}}")"#),
+        )
+    } else {
+        // Scalar assignment touches only element zero of a Bash prompt array.
+        // The separator distinguishes an existing value from an unset hook.
+        // Other POSIX shells still use the regular epilogue.
+        (
+            format!(
+                r#"if [ -n "${{BASH_VERSION-}}" ]; then PROMPT_COMMAND="{done}${{PROMPT_COMMAND+;}}${{PROMPT_COMMAND-}}"; fi"#
+            ),
+            format!(
+                r#"case ${{PROMPT_COMMAND-}} in {done}) unset 'PROMPT_COMMAND[0]';; '{done};'*) PROMPT_COMMAND=${{PROMPT_COMMAND#'{done};'}};; esac"#
+            ),
+        )
+    };
+    format!(
+        r#"{done}() {{ __tmux_mcp_ec=$?; {remove}; unset -f {done}; {report}; }}; {install}; echo "{start_marker}"; {command} ; {done}"#
+    )
 }
 
 /// Prefer the pane's live shell binary over the process-wide default when wrapping markers.

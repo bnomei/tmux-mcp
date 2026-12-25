@@ -10,9 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `cancel-command` in `@execute` removes queued commands by ID or requests
   Ctrl-C for a running foreground job. The command snapshot stays `running`
-  while the tracker waits for an exit report or a return to the shell.
+  until the shell reports its exit or tracking fails. An unconfirmed
+  interrupt blocks further command dispatch on that pane.
 
 ### Fixed
+- Command snapshots now serialize tracking failures as `tracking_error`,
+  matching the documented status and command acceptance responses.
 - Corrected `capture-pane` docs: negative offsets count back from the first
   visible row. Omit `end` to capture through the screen bottom, or use `lines`
   alone to include up to that many history lines above the visible screen.
