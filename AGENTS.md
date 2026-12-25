@@ -10,7 +10,8 @@ Give clients a real terminal that a human can attach to. A §Tracked Command let
 
 - Start with [GLOSSARY.md](GLOSSARY.md) for concepts and [README.md](README.md#capabilities) for observable behavior. Check registration, callers and assertions before changing either.
 - `src/main.rs` resolves startup options and calls the library's `serve_stdio`. `src/lib.rs` owns the modules. Keep the MCP adapter private; expose Rust types, not rmcp routers or request contexts.
-- `src/security.rs` owns TOML, tool groups and authorization. `src/server.rs` composes feature and policy filters, dispatches requests and projects results. Update both when changing a tool's reachability.
+- `src/security.rs` owns TOML, tool groups and authorization. `src/server.rs` composes routers and policy filters. Update both when changing a tool's reachability.
+- Keep tool inputs with their handlers under `src/server/`: `topology.rs` for sessions, windows, panes and clients, `buffers.rs` for storage and search, `input.rs` for typing and special keys. `protocol.rs` dispatches requests and `results.rs` projects shared results.
 - `src/commands.rs` owns command identity, pane queues, interrupts and retained results. `src/tmux.rs` owns local and SSH processes, tmux parsing and streaming search. `src/types.rs` and `src/errors.rs` serve Rust callers.
 - `skills/` supplies the installed and embedded guides. Keep client-specific tool filters outside served files. Check the wire examples against the same binary as the guides.
 

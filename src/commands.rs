@@ -28,9 +28,13 @@ use target::{PaneKey, SessionIdentity};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrackingConfig {
+    /// First scrollback window to search for the command's boundaries.
     pub capture_initial_lines: u32,
+    /// Largest scrollback window to inspect, capped at 16,000 lines.
     pub capture_max_lines: u32,
+    /// Lifetime of completed records. Submission requires at least five minutes.
     pub completed_retention_minutes: u64,
+    /// Maximum number of active and retained records combined, capped at 1,000.
     pub max_entries: u32,
     /// Mark a dispatched job overdue; never stop waiting or release its lane.
     pub tracking_deadline_seconds: u64,
@@ -76,6 +80,7 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
+    /// Target an existing tmux pane ID such as `%4`. Validation runs at submission.
     pub fn new(pane: impl Into<String>, command: impl Into<String>) -> Self {
         Self {
             pane: pane.into(),
@@ -84,17 +89,20 @@ impl CommandSpec {
             delay_ms: None,
         }
     }
+    /// Override the tracker's default socket for this command and its follow-ups.
     pub fn socket(mut self, socket: impl Into<String>) -> Self {
         self.socket = Some(socket.into());
         self
     }
+    /// Pause after each typed character. Leave unset for a single literal send.
     pub fn delay_ms(mut self, delay_ms: u64) -> Self {
         self.delay_ms = Some(delay_ms);
         self
     }
 }
 
-/// Final output is immutable. None means unavailable, not empty.
+/// A point-in-time observation. Only confirmed shell completion yields an exit code.
+/// Final output is immutable: `None` means unavailable, not an empty capture.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CommandSnapshot {
@@ -102,18 +110,23 @@ pub struct CommandSnapshot {
     pub pane_id: String,
     pub status: CommandStatus,
     pub elapsed_ms: u64,
+    /// Current dispatch or collection step, when applicable.
     pub phase: Option<&'static str>,
+    /// The execution deadline passed without exit proof. Do not resubmit.
     pub overdue: bool,
     pub exit_code: Option<i32>,
+    /// A tracking error distinguishes `not_sent` from `outcome_unknown`.
     pub reason: Option<String>,
     pub output: Option<String>,
     pub output_truncated: bool,
 }
 
+/// The snapshot and the outcome of this caller's wait, independent of other waiters.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WaitOutcome {
     pub snapshot: CommandSnapshot,
+    /// A positive budget expired while the command was still unfinished.
     pub wait_timed_out: bool,
 }
 
@@ -305,7 +318,28 @@ fn missing() -> Error {
     invalid("unknown or expired command id")
 }
 
-/// Share one instance across users of a tmux server. Call shutdown before dropping it.
+/// Clones share queues and history. Call [`Self::shutdown`] when finished.
+///
+/// Direct Rust calls are trusted. For MCP clients, pass a dedicated tracker to
+/// [`crate::serve_stdio`] so the server can enforce its policy on every request.
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use tmux_mcp_rs::{commands::{CommandSpec, CommandTracker}, types::ShellType};
+///
+/// # async fn example() -> tmux_mcp_rs::errors::Result<()> {
+/// let tracker = CommandTracker::new(ShellType::Unknown);
+/// let id = tracker.submit(CommandSpec::new("%4", "pwd")).await?;
+/// let result = tracker.wait(id, Duration::from_secs(5)).await?;
+/// if result.wait_timed_out {
+///     // Keep the ID and read it again instead of submitting `pwd` twice.
+///     let latest = tracker.snapshot(id).await?;
+///     println!("{:?}", latest.status);
+/// }
+/// tracker.shutdown().await;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct CommandTracker {
     registry: Arc<Mutex<Registry>>,
@@ -324,10 +358,12 @@ impl std::fmt::Debug for CommandTracker {
 }
 
 impl CommandTracker {
+    /// Use [`ShellType::Unknown`] to detect Bash, Zsh or Fish at dispatch.
     pub fn new(shell: ShellType) -> Self {
         Self::with_tracking(shell, TrackingConfig::default())
     }
 
+    /// Start an independent registry with explicit capture and retention limits.
     pub fn with_tracking(shell: ShellType, tracking: TrackingConfig) -> Self {
         Self {
             registry: Arc::default(),
@@ -426,6 +462,7 @@ impl CommandTracker {
         Ok(id)
     }
 
+    /// Read immediately. Unknown and expired handles return an error.
     pub async fn snapshot(&self, id: CommandId) -> Result<CommandSnapshot> {
         Ok(self
             .record(&id.to_string(), false)
@@ -434,6 +471,8 @@ impl CommandTracker {
             .snapshot(id))
     }
 
+    /// Wait for completion up to `budget`. Zero polls once. Dropping the wait
+    /// or reaching the deadline leaves the underlying command alone.
     pub async fn wait(&self, id: CommandId, budget: Duration) -> Result<WaitOutcome> {
         let (record, wait_timed_out) = self.observe(id, budget).await.ok_or_else(missing)?;
         Ok(WaitOutcome {
@@ -442,6 +481,8 @@ impl CommandTracker {
         })
     }
 
+    /// Withdraw queued work or request a guarded interrupt. The returned snapshot
+    /// can still be running; use [`Self::wait`] to observe the final outcome.
     pub async fn cancel(&self, id: CommandId) -> Result<CommandSnapshot> {
         self.cancel_command(&id.to_string())
             .await?

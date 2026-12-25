@@ -1,3 +1,7 @@
+use super::buffers::*;
+#[cfg(feature = "interactive")]
+use super::input::*;
+use super::topology::*;
 use super::*;
 use crate::commands::CommandSpec;
 use crate::test_support::TmuxStub;

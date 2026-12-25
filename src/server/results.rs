@@ -1,3 +1,5 @@
+use super::buffers::ShowBufferInput;
+use super::topology::CapturePaneInput;
 use super::*;
 use rmcp::handler::server::common::schema_for_output;
 
