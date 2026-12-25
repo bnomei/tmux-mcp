@@ -33,10 +33,11 @@ pub enum ToolFilterMode {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ToolFilter {
-    /// An empty deny list leaves the tool surface unchanged; an empty allow list hides it.
+    /// Defaults to `deny`. With no items, `deny` excludes nothing and `allow` excludes all.
     #[serde(default)]
     pub mode: ToolFilterMode,
-    /// Tool names or group labels expanded against the tool manifest.
+    /// Names and groups (`@all` includes every known tool). Compilation trims
+    /// whitespace, folds ASCII case and ignores blank entries and duplicates.
     #[serde(default)]
     pub items: Vec<String>,
 }
@@ -61,6 +62,8 @@ struct ToolManifestEntry {
     groups: &'static [&'static str],
 }
 
+// Policy names span all builds. The server filters its registered routes;
+// expanding a group here cannot enable a feature omitted from the binary.
 const TOOL_MANIFEST: &[ToolManifestEntry] = &[
     ToolManifestEntry {
         name: "socket-for-path",
@@ -399,9 +402,9 @@ pub enum CommandFilterMode {
     /// Do not apply any command filtering.
     #[default]
     Off,
-    /// Allow only commands that match at least one pattern.
+    /// Require a match for every statement. No patterns means nothing passes.
     Allowlist,
-    /// Deny commands that match any pattern.
+    /// Reject the whole input if any statement matches any pattern.
     Denylist,
 }
 
@@ -409,7 +412,8 @@ pub enum CommandFilterMode {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ShellConfig {
-    /// One of `auto`, `bash`, `zsh`, or `fish` (CLI `--shell-type` wins when unset).
+    /// TOML `type` takes precedence over `--shell-type` (default `auto`).
+    /// The CLI validates `auto`, `bash`, `zsh` or `fish` after TOML parsing.
     #[serde(rename = "type")]
     pub shell_type: Option<String>,
 }
@@ -418,7 +422,9 @@ pub struct ShellConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SshConfig {
-    /// Connection string accepted by `parse_ssh_args` (for example `user@host`).
+    /// Trusted SSH options followed by the destination, parsed by
+    /// [`crate::tmux::parse_ssh_args`]. The CLI prefers `--ssh` over this
+    /// setting, then falls back to `TMUX_MCP_SSH` and finally local tmux.
     #[serde(default)]
     pub remote: Option<String>,
 }
@@ -427,7 +433,8 @@ pub struct SshConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchConfig {
-    /// Buffer size above which search streams `show-buffer` to a temp file first.
+    /// Stream `show-buffer` through a local temp file when the size hint
+    /// exceeds this many bytes (default 262,144). An absent hint counts as zero.
     #[serde(default = "default_streaming_threshold_bytes")]
     pub streaming_threshold_bytes: u64,
 }
@@ -444,28 +451,31 @@ impl Default for SearchConfig {
     }
 }
 
-/// Regex-based command filtering configuration for `execute-command` statements.
+/// `[security.command_filter]` checks tracked commands, interactive text and
+/// buffer set/append content. It does not track the pane's current input line.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct CommandFilter {
     /// With filtering off (the default), no pattern restricts execution.
     #[serde(default)]
     pub mode: CommandFilterMode,
-    /// Rust regex patterns applied per split shell statement (not the raw line alone).
+    /// Rust regexes, empty by default. Even `off` requires valid patterns.
     #[serde(default)]
     pub patterns: Vec<String>,
 }
 
 /// `[security]` section of config.toml: capability flags, target allowlists, filters.
 ///
-/// With enforcement enabled, omitted socket, session and pane lists impose no
+/// `enabled` and every `allow_*` switch default to true. With enforcement
+/// enabled, omitted socket, session and pane lists impose no
 /// restriction. An omitted buffer path list instead selects a temporary directory.
 /// An explicit empty list denies every target of that kind. A tool must pass
 /// both its capability flag and the tool filter.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
-    /// Master switch; when false every check short-circuits to allow.
+    /// False bypasses `check_*` decisions and path containment checks, not
+    /// policy compilation, target lookup or filesystem operations by callers.
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Gates `execute-command`, `get-command-result`, and `cancel-command`.
@@ -495,7 +505,7 @@ pub struct SecurityConfig {
     /// Gates inventory tools (`list-*`, `find-session`, `socket-for-path`, …).
     #[serde(default = "default_true")]
     pub allow_list: bool,
-    /// `None` = unrestricted; `Some([])` denies every socket.
+    /// Exact effective socket paths, including any resolved process default.
     #[serde(default)]
     pub allowed_sockets: Option<Vec<String>>,
     /// Match by session id or session name when present.
@@ -508,10 +518,10 @@ pub struct SecurityConfig {
     /// local temporary directory or of `/tmp` for SSH.
     #[serde(default)]
     pub allowed_buffer_paths: Option<Vec<String>>,
-    /// Regex allow/deny applied per split shell statement on `execute-command`.
+    /// Per-statement text policy, off by default.
     #[serde(default)]
     pub command_filter: CommandFilter,
-    /// Fine-grained tool name/group surface filter (`@read`, `execute-command`, …).
+    /// Additional name/group restrictions. Defaults to denying nothing.
     #[serde(default)]
     pub tools: ToolFilter,
 }
@@ -553,7 +563,7 @@ pub struct ConfigFile {
     /// Default shell dialect for tracked-command wrappers.
     #[serde(default)]
     pub shell: ShellConfig,
-    /// Optional remote tmux via OpenSSH (`TMUX_MCP_SSH` / CLI can override).
+    /// Remote tmux connection settings, unset by default.
     #[serde(default)]
     pub ssh: SshConfig,
     /// Capability flags, allowlists, and command/tool filters.
@@ -572,6 +582,11 @@ impl ConfigFile {
     ///
     /// This does not load environment overrides or compile the policy. Use
     /// [`SecurityPolicy::from_config_with_env`] for the CLI's tool selection.
+    ///
+    /// # Errors
+    /// Returns [`Error::Config`] for malformed TOML, unknown or retired keys,
+    /// invalid field types, retention below five minutes or `max_entries`
+    /// outside `1..=1000`.
     pub fn parse(contents: &str) -> Result<Self> {
         let table: toml::Table = toml::from_str(contents).map_err(|e| Error::Config {
             message: e.to_string(),
@@ -621,6 +636,11 @@ impl ConfigFile {
 }
 
 /// Compiled runtime enforcer for tool, target, path, and command policy checks.
+///
+/// The default uses [`SecurityConfig`] defaults without environment overrides.
+/// All `check_*` methods return [`Error::PolicyDenied`] on rejection and
+/// succeed unconditionally when enforcement is disabled. The `resolve_*`
+/// methods return the original path unchanged when enforcement is disabled.
 #[derive(Debug, Clone)]
 pub struct SecurityPolicy {
     config: SecurityConfig,
@@ -637,6 +657,12 @@ impl Default for SecurityPolicy {
 impl SecurityPolicy {
     /// Compile tool groups and command patterns without consulting the environment.
     ///
+    /// # Errors
+    /// Returns [`Error::Config`] for invalid regexes or unknown tools or
+    /// groups, even when enforcement is disabled.
+    ///
+    /// # Examples
+    ///
     /// ```
     /// use tmux_mcp_rs::security::{ConfigFile, SecurityPolicy};
     /// let config = ConfigFile::parse("[security.tools]\nmode = 'allow'\nitems = ['@read']")?;
@@ -651,6 +677,11 @@ impl SecurityPolicy {
 
     /// Compile a policy, replacing only the tool filter when `TMUX_MCP_TOOLS`
     /// is nonblank. A comma-separated list without a mode defaults to `deny:`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Config`] for non-UTF-8 values, prefixes other than
+    /// `allow:` or `deny:` (ASCII case-insensitive), or failures compiling
+    /// the resulting policy as in [`Self::from_config`].
     pub fn from_config_with_env(mut config: SecurityConfig) -> Result<Self> {
         if let Some(filter) = tool_filter_from_env()? {
             config.tools = filter;
@@ -658,13 +689,18 @@ impl SecurityPolicy {
         Self::compile(config)
     }
 
-    /// Default-permissive capability flags with optional `TMUX_MCP_TOOLS` overlay.
+    /// Apply `TMUX_MCP_TOOLS` to the default policy. Invalid overrides return
+    /// [`Error::Config`] as in [`Self::from_config_with_env`].
     pub fn default_with_env() -> Result<Self> {
         Self::from_config_with_env(SecurityConfig::default())
     }
 
     /// Read a TOML file and compile its security section with `TMUX_MCP_TOOLS`.
     /// Use [`ConfigFile::parse`] instead when validating startup tracking limits.
+    ///
+    /// # Errors
+    /// Returns [`Error::Config`] if reading UTF-8, deserializing the full
+    /// configuration or compiling the effective policy fails.
     #[allow(dead_code)] // Library API; the binary already parsed the entire config.
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path).map_err(|e| Error::Config {
@@ -697,7 +733,8 @@ impl SecurityPolicy {
         })
     }
 
-    /// Check a tool's capability flag and name filter. This neither checks
+    /// Check a canonical tool name against both the capability flag and name
+    /// filter. Unknown names are denied under enforcement. This neither checks
     /// build features nor authorizes the tool's arguments or target.
     pub fn check_tool(&self, tool_name: &str) -> Result<()> {
         if !self.config.enabled {
@@ -795,6 +832,11 @@ impl SecurityPolicy {
     /// With filtering enabled, a pipeline or substitution must pass for every
     /// component. Patterns match substrings unless anchored. This is a text
     /// filter, not a shell interpreter or an execution sandbox.
+    ///
+    /// # Errors
+    /// Active filters return [`Error::PolicyDenied`] for recognized ANSI-C
+    /// quoting, shell `-c` wrappers or rejected statements. A regex denial
+    /// includes the statement text; treat the error as sensitive.
     pub fn check_command(&self, command: &str) -> Result<()> {
         if !self.config.enabled {
             return Ok(());
@@ -810,6 +852,7 @@ impl SecurityPolicy {
         collect_shell_statements(command, &mut statements);
 
         if statements.is_empty() {
+            // Even blank or separator-only input must satisfy an active allowlist.
             return self.check_command_line(command.trim());
         }
 
@@ -845,7 +888,8 @@ impl SecurityPolicy {
         }
     }
 
-    /// Validate a session id against the allowed sessions list.
+    /// Compare one literal session ID or name without resolving aliases.
+    /// Use [`Self::check_session_identity`] when both are known.
     pub fn check_session(&self, session: &str) -> Result<()> {
         self.check_session_identity(session, None)
     }
@@ -882,7 +926,8 @@ impl SecurityPolicy {
         }
     }
 
-    /// Validate a pane id against the allowed panes list.
+    /// Match the exact pane ID. Check the socket and owning session separately;
+    /// different tmux servers can assign the same ID.
     pub fn check_pane(&self, pane_id: &str) -> Result<()> {
         if !self.config.enabled {
             return Ok(());
@@ -902,12 +947,12 @@ impl SecurityPolicy {
         }
     }
 
-    /// Returns true if session allowlist enforcement is configured.
+    /// Whether a session list was supplied, even if empty or enforcement is off.
     pub fn has_session_allowlist(&self) -> bool {
         self.config.allowed_sessions.is_some()
     }
 
-    /// Returns true if pane allowlist enforcement is configured.
+    /// Whether a pane list was supplied, even if empty or enforcement is off.
     pub fn has_pane_allowlist(&self) -> bool {
         self.config.allowed_panes.is_some()
     }
@@ -915,8 +960,12 @@ impl SecurityPolicy {
     /// Validate a local buffer *source* path (must already exist) and return the
     /// canonical path to pass to tmux.
     ///
-    /// Rejects `..` traversal. With no `allowed_buffer_paths`, only relative paths
-    /// under the process temp sandbox are accepted.
+    /// By default, resolve relative to [`default_buffer_dir`]. Explicit roots
+    /// constrain the result without rebasing relative paths onto those roots.
+    ///
+    /// # Errors
+    /// Returns [`Error::PolicyDenied`] for `..`, absolute paths under the
+    /// default policy or failure to canonicalize within an allowed root.
     pub fn resolve_local_buffer_path(&self, path: &str) -> Result<String> {
         if !self.config.enabled {
             return Ok(path.to_string());
@@ -952,6 +1001,12 @@ impl SecurityPolicy {
 
     /// Validate a local buffer *destination* path (may not exist yet) and return
     /// the path to pass to tmux, creating the default sandbox dir when needed.
+    /// This does not create the file or reserve the path against later changes.
+    ///
+    /// # Errors
+    /// Returns [`Error::PolicyDenied`] for invalid paths as in
+    /// [`Self::resolve_local_buffer_path`], missing filenames or failure to
+    /// create the default root. A new file needs an existing, allowed parent.
     pub fn resolve_local_buffer_destination_path(&self, path: &str) -> Result<String> {
         if !self.config.enabled {
             return Ok(path.to_string());
@@ -991,6 +1046,10 @@ impl SecurityPolicy {
     /// Check an existing remote file against canonical roots on the same host.
     /// The caller must resolve both the candidate and the roots over SSH;
     /// this method only compares the supplied paths.
+    ///
+    /// # Errors
+    /// Returns [`Error::PolicyDenied`] for `..` in the original path, an
+    /// absolute path under the default policy or no matching canonical root.
     pub fn resolve_remote_buffer_path(
         &self,
         path: &str,
@@ -1029,7 +1088,8 @@ impl SecurityPolicy {
         }
     }
 
-    /// Remote dirs that must pass SSH path checks when validating buffer paths.
+    /// Roots to canonicalize on the remote host, even if enforcement is off.
+    /// Only an omitted list selects [`default_remote_buffer_dir`].
     pub fn remote_buffer_allowlist_candidates(&self) -> Vec<String> {
         match &self.config.allowed_buffer_paths {
             Some(paths) => paths.clone(),
@@ -1042,7 +1102,13 @@ impl SecurityPolicy {
         self.config.enabled && self.config.allowed_buffer_paths.is_none()
     }
 
-    /// Map a caller buffer path into a remote candidate before SSH realpath.
+    /// Anchor relative paths under the default remote root before SSH realpath.
+    /// Explicit roots or disabled enforcement leave the spelling unchanged.
+    /// This candidate is not authorization to read or write.
+    ///
+    /// # Errors
+    /// With enforcement on, returns [`Error::PolicyDenied`] for `..` or an
+    /// absolute path when using the default root.
     pub fn remote_buffer_path_candidate(&self, path: &str) -> Result<String> {
         if !self.config.enabled {
             return Ok(path.to_string());
@@ -1074,7 +1140,12 @@ impl SecurityPolicy {
         ))
     }
 
-    /// Split a remote buffer path into parent directory and filename for staged writes.
+    /// Split a remote save candidate so its parent can be resolved separately.
+    ///
+    /// # Errors
+    /// Propagates [`Self::remote_buffer_path_candidate`] errors and returns
+    /// [`Error::PolicyDenied`] if the candidate lacks a filename or nonempty
+    /// parent, even when enforcement is off.
     pub fn remote_buffer_destination_path_candidate(&self, path: &str) -> Result<(String, String)> {
         let candidate = self.remote_buffer_path_candidate(path)?;
         let candidate_path = Path::new(&candidate);
@@ -1098,9 +1169,15 @@ impl SecurityPolicy {
         Ok((parent, filename))
     }
 
-    /// Check a remote destination whose file may not exist yet. Use the basename
+    /// Authorize a new remote file after ruling out a dangling symlink. Check
+    /// existing files with [`Self::resolve_remote_buffer_path`]. Use the basename
     /// from [`Self::remote_buffer_destination_path_candidate`] unchanged and
     /// canonicalize its parent and the allowed roots on the remote host.
+    ///
+    /// # Errors
+    /// Returns [`Error::PolicyDenied`] for the same path restrictions as
+    /// [`Self::resolve_remote_buffer_path`], testing containment of the parent
+    /// only. The supplied filename is trusted, not revalidated here.
     pub fn resolve_remote_buffer_destination_path(
         &self,
         path: &str,
@@ -1195,6 +1272,8 @@ fn writable_buffer_path_under_dirs<P: AsRef<Path>>(
         });
     }
 
+    // Inspect the entry without following links so even a dangling symlink
+    // goes through full canonicalization rather than the new-file path.
     if std::fs::symlink_metadata(candidate).is_ok() {
         return canonical_buffer_path_under_dirs(original_path, candidate, allowed_dirs);
     }
@@ -1234,6 +1313,7 @@ fn remote_path_is_under_allowed_dir(canonical_path: &str, canonical_dir: &str) -
         return true;
     }
 
+    // Require a component boundary: a sibling with the same prefix is outside.
     let dir = canonical_dir.trim_end_matches('/');
     canonical_path
         .strip_prefix(dir)
@@ -1388,7 +1468,6 @@ fn command_basename(command: &str) -> &str {
     command.rsplit('/').next().unwrap_or(command)
 }
 
-/// Append a trimmed, non-empty statement to the output list.
 fn flush_statement(current: &mut String, out: &mut Vec<String>) {
     let trimmed = current.trim();
     if !trimmed.is_empty() {
@@ -1484,7 +1563,9 @@ fn is_shell_group_open_brace(chars: &[char], index: usize) -> bool {
     true
 }
 
-/// Split a command into the individual shell statements the shell would run.
+/// Extract candidate statements for text filtering without evaluating shell
+/// expansions. Nested commands are checked separately, not interpolated into
+/// the enclosing statement.
 ///
 /// Separators are unquoted `;`, `|`, shell-control `&`, and newlines. Escapes
 /// (`\;`) keep the next character literal so they are not treated as separators.

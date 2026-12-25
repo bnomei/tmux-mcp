@@ -35,7 +35,8 @@ struct Cli {
     ssh: Option<String>,
 }
 
-/// Map CLI/`config.toml` shell names to the tracker dialect (case-insensitive).
+/// `auto` defers detection until dispatch. A misspelled requirement must fail
+/// startup rather than silently enabling detection.
 fn parse_shell_type(s: &str) -> Result<ShellType, String> {
     match s.to_lowercase().as_str() {
         "auto" => Ok(ShellType::Unknown),
@@ -57,6 +58,8 @@ fn init_tracing() {
     }
 }
 
+/// Signal the stdio service to stop tracking on Ctrl-C or Unix SIGTERM.
+/// If the runtime cannot install a SIGTERM listener, keep waiting for Ctrl-C.
 async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
 
@@ -110,6 +113,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             .unwrap_or(&cli.shell_type),
     )
     .map_err(|e| format!("Error parsing shell type: {e}"))?;
+    // Freeze the route before the version probe and tracker construction so
+    // both use the same tmux endpoint. Unspecified overrides leave the
+    // corresponding environment defaults in effect.
     if let Some(socket) = cli.socket {
         std::env::set_var("TMUX_MCP_SOCKET", socket);
     }

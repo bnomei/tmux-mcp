@@ -5,6 +5,12 @@
 //! shell exit status independently of scrollback. Direct tracker calls and
 //! low-level [`tmux`] operations do not inherit an MCP client's permissions.
 //!
+//! Keep the [`commands::CommandId`] returned by [`commands::CommandTracker::submit`].
+//! A wait can expire while the shell is still running. Wait again with the same
+//! ID to collect the outcome; submitting the same text starts a new command.
+//! The tracker keeps results in memory, so restarting the server loses the
+//! handles even if the tmux session survives.
+//!
 //! # Embedding a read-only server
 //!
 //! This example restricts the tool surface without reading `TMUX_MCP_TOOLS`.
@@ -35,10 +41,16 @@ mod server;
 
 /// Serve one MCP client over stdin and stdout until EOF or `shutdown` resolves.
 ///
-/// Reserve stdout for protocol messages and supply a fresh, dedicated tracker.
-/// Keep the socket and SSH defaults fixed for the connection. After the service
-/// stops, the server shuts down the tracker without terminating tmux shells.
-/// Resolve `shutdown` and await this function to allow that cleanup to run.
+/// Reserve stdout for protocol messages. Set the socket and SSH defaults before
+/// constructing the tracker and keep them fixed for the connection. See
+/// [`tmux::freeze_process_defaults`] for process-wide routing.
+///
+/// Supply a fresh tracker. The server applies `policy` to its own handle, but
+/// pre-existing clones share the registry without acquiring that policy.
+///
+/// After startup, resolve `shutdown` and await this function rather than dropping
+/// its future. Cleanup calls [`commands::CommandTracker::shutdown`] across all
+/// clones and leaves the tmux shells running.
 ///
 /// # Errors
 /// Returns an error if the MCP service fails to start or its task fails to join.
@@ -62,15 +74,10 @@ pub async fn serve_stdio(
     Ok(())
 }
 
-/// Side-channel command execution tracking across tmux panes.
 pub mod commands;
-/// Domain errors and the crate-wide `Result` alias.
 pub mod errors;
-/// Security policy: tool surface, allowlists, command filters, buffer path sandbox.
 pub mod security;
-/// Local/SSH tmux process adapter, parsers, and buffer search.
 pub mod tmux;
-/// Shared session/window/pane/buffer/search DTOs used by tools and resources.
 pub mod types;
 
 #[cfg(test)]

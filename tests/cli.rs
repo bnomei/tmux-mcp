@@ -1,5 +1,5 @@
-//! Check startup diagnostics and clean EOF in a child process so configuration
-//! and routing overrides cannot leak into the test runner.
+//! Distinguish CLI, environment and TOML validation errors from MCP startup
+//! failures by inspecting the binary's exit status and stderr.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -31,6 +31,8 @@ fn command() -> Command {
     command
 }
 
+/// Close the client pipe before the first MCP request. Even valid settings
+/// lead to a nonzero exit here, but only after reaching `serve_stdio`.
 fn run_with_stdin_closed(args: &[&str]) -> std::process::Output {
     let mut child = command()
         .args(args)

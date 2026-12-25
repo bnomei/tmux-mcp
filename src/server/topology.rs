@@ -1,5 +1,7 @@
 //! Inventory, capture and layout tools for a selected tmux socket. Session
 //! restrictions also apply to indirect targets such as panes and client TTYs.
+//! Kill requests go through the command tracker so it can account for work
+//! on the affected panes. `protocol` handles resource change notifications.
 use super::*;
 /// `socket-for-path`: derive a deterministic isolated socket from a project path.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1246,6 +1248,8 @@ impl TmuxMcpServer {
         {
             return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
         }
+        // Enabling broadcast adds recipients. Turning it off must remain
+        // possible even when a pane in the window is outside the allowlist.
         if input.0.enabled {
             if let Err(e) = self
                 .enforce_allowed_panes_for_window(&input.0.window_id, socket.as_deref())

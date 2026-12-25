@@ -13,6 +13,8 @@ fn page(
     resources.sort_by(|a, b| a.uri.cmp(&b.uri));
     // Windows linked into multiple sessions expose the same window and pane URIs.
     resources.dedup_by(|a, b| a.uri == b.uri);
+    // Each page rebuilds the catalog. Resume by URI even if the preceding
+    // page's last resource disappeared or earlier entries shifted.
     if let Some(cursor) = request.and_then(|r| r.cursor) {
         let key = cursor
             .strip_prefix("after:")
@@ -67,6 +69,8 @@ impl TmuxMcpServer {
             return Ok(resources);
         }
 
+        // Permission to read a known URI does not grant permission to
+        // enumerate the sessions, windows and panes needed to discover it.
         let can_discover_sessions = self.policy.check_tool("list-sessions").is_ok();
         let can_discover_windows =
             can_discover_sessions && self.policy.check_tool("list-windows").is_ok();
@@ -255,6 +259,8 @@ impl TmuxMcpServer {
         Ok(resources)
     }
 
+    // Live reads report denials and tmux failures as text at the requested
+    // URI. A completed MCP response need not contain the requested data.
     pub(super) async fn read_live_resource(
         &self,
         request: rmcp::model::ReadResourceRequestParams,

@@ -1,4 +1,5 @@
-//! Exercise real tmux layouts, input, paste buffers and tracked shell outcomes.
+//! Exercise the Rust API against real tmux layouts, input, paste buffers and
+//! interactive shells. The stdio adapter is covered separately in `protocol.rs`.
 //!
 //! Each fixture owns a temporary socket. Install tmux, Bash, Zsh and Fish and
 //! run `TMUX_MCP_INTEGRATION=1 cargo test --locked --test integration`.
@@ -23,7 +24,9 @@ fn unique_session_name(prefix: &str) -> String {
     format!("{}-{}-{}", prefix, std::process::id(), count)
 }
 
-/// Fixture that cleans up test sessions on drop.
+/// Keep a boot session alive so removing the last test session does not restart
+/// tmux with different defaults. Drop attempts to stop the entire private server,
+/// including sessions that were renamed or never registered for cleanup.
 struct TmuxFixture {
     _socket_dir: TempDir,
     socket_path: String,
@@ -94,6 +97,8 @@ impl Drop for TmuxFixture {
     }
 }
 
+/// Wait for screen or history text, including echoed input. To prove execution,
+/// use a marker assembled by the shell or collect the tracked command result.
 async fn wait_for_pane_output(
     pane_id: &str,
     needle: &str,
@@ -359,7 +364,7 @@ async fn test_paste_text_holds_newlines_with_bracketed_paste() {
 
     use tmux_mcp_rs::tmux;
 
-    // Fixture boots bash; bracketed paste needs zsh (skip when absent).
+    // Use Zsh's bracketed-paste widget rather than relying on local Bash settings.
     let zsh_ok = Command::new("zsh")
         .arg("--version")
         .output()

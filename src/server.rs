@@ -1,8 +1,9 @@
-//! stdio MCP server: tool router, input/output schemas, and dynamic resources.
+//! The stdio MCP adapter builds one tool router for discovery and dispatch.
 //!
-//! `TmuxMcpServer` wires `CommandTracker`, `SecurityPolicy`, and the tmux adapter
-//! into rmcp tools. Policy removes disallowed routes at construction and is
-//! re-checked per call for sockets, sessions, panes, commands, and buffer paths.
+//! Feature flags and policy determine which routes exist. Handlers and the
+//! command tracker authorize individual targets at call time. Resources,
+//! prompts and Native Tasks have separate entry points in `protocol`, so
+//! they must check the underlying tool permissions too.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -384,6 +385,9 @@ impl TmuxMcpServer {
         templates
     }
 
+    // For both panes and windows, Ok(None) means no session restriction,
+    // not a missing target. With an allowlist, metadata reads can reuse the
+    // authorized snapshot and lookup failures deny access.
     async fn enforce_session_for_pane(
         &self,
         pane_id: &str,
@@ -420,6 +424,8 @@ impl TmuxMcpServer {
         Ok(Some(info))
     }
 
+    // An allowed name can refer to a session that has yet to be created.
+    // Only a nonmatching target needs a live lookup to try its other identity.
     async fn enforce_session_target(
         &self,
         target: &str,

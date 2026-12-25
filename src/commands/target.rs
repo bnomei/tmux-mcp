@@ -2,6 +2,8 @@
 //! lifetime. Authorization covers every session linked to the target window.
 use super::*;
 
+/// Lane identity follows the server-reported socket and process lifetimes.
+/// Session links and foreground programs can change without creating a new lane.
 #[derive(Clone, Debug)]
 pub(crate) struct PaneKey {
     // Preserve the caller's authorized route, but aliases share the same lane.
@@ -67,6 +69,8 @@ pub(super) struct Target {
     pub blocked: bool,
 }
 
+/// Fold linked-window rows into one target. Only a nonempty inventory that
+/// passes the row checks can establish absence (`Ok(None)`).
 fn parse_target(rows: &str, pane: &str, socket: Option<&str>) -> Result<Option<Target>> {
     let malformed = || invalid("cannot verify pane identity");
     let mut target: Option<Target> = None;
@@ -169,7 +173,8 @@ impl CommandTracker {
         Ok(target.key)
     }
 
-    /// Unconfirmed ownership can outlive the record that caused it.
+    /// Read the owner then FIFO waiters for a session-checked inspector target.
+    /// The blocked flag can remain true after the owner's record expires.
     pub(crate) fn active_queue(&self, key: &PaneKey) -> Result<(bool, Vec<CommandRecord>)> {
         self.check_target("get-command-result", &key.pane, key.socket.as_deref())?;
         let reg = self.lock();
@@ -230,6 +235,8 @@ impl CommandTracker {
         }
     }
 
+    /// Check the live target outside the registry lock, then verify the worker
+    /// still owns the lane before saving the authorized sessions for follow-ups.
     pub(super) async fn preflight(
         &self,
         id: CommandId,
@@ -386,6 +393,8 @@ impl CommandTracker {
             let mut target = parse_target(&rows, id, socket)?
                 .ok_or_else(|| invalid("missing input recipient"))?;
             self.check_sessions(&target.sessions)?;
+            // Inventory order is not membership. Compare sorted links within
+            // each pane and iterate panes in key order for the next recheck.
             target.sessions.sort_unstable();
             recipients.members.push((target.key, target.sessions));
         }

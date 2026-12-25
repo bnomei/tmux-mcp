@@ -1,8 +1,8 @@
 #![cfg_attr(target_os = "linux", allow(dead_code, unused_imports))]
 
-//! Check byte cursors, UTF-8 boundaries and match budgets across search pages.
-//! The optional corpus exercises probe-and-refine workflows off Linux. The
-//! synthetic paging cases run without that corpus.
+//! Check that byte cursors preserve match order and UTF-8 boundaries across
+//! search pages. Synthetic cases cover in-memory text and, on Unix, stubbed
+//! tmux buffers. Only the non-Linux probe workflows need the optional corpus.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,8 +20,8 @@ mod test_support;
 
 const FIXTURE_PATH: &str = "tests/fixtures/old-man-and-the-sea.txt";
 
-/// Load the fixture text, or `None` if absent. It is gitignored to avoid
-/// committing copyrighted text, so dependent tests skip on a fresh clone.
+/// The copyrighted corpus stays out of Git. Dependent tests skip if the local
+/// file is missing, unreadable or invalid UTF-8.
 fn load_fixture() -> Option<String> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH);
     fs::read_to_string(fixture).ok()
@@ -709,6 +709,8 @@ fn test_subsearch_rejects_non_progressing_budgets_and_split_utf8_cursors() {
 
 #[test]
 fn test_subsearch_pages_preserve_regex_context_and_stop_at_the_anchor_window() {
+    // One byte on either side of x expands to whole emoji. Resuming at x must
+    // not turn it into the start of the window and activate the `^x🌍` branch.
     let text = "prefix🦀x🌍suffix";
     let mut resume_from_offset = None;
     for (offset, len, next) in [(6, 4, Some(10)), (10, 1, Some(15)), (15, 0, None)] {

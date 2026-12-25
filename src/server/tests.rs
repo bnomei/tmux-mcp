@@ -2450,6 +2450,8 @@ async fn send_keys_rechecks_recipients_before_each_independent_send() {
         stub.set_var("TMUX_STUB_SEND_KEYS_LOG", log.path());
         stub.set_var("TMUX_STUB_TRACKER_PANES", &both);
         stub.set_var("TMUX_STUB_INVENTORY_COUNT", count.path());
+        // Lookups one and two cover the lease and first send. Change the
+        // inventory before the next character, repeat, Enter or chunk.
         stub.set_var("TMUX_STUB_CHANGE_AT", "3");
         stub.set_var("TMUX_STUB_CHANGED_PANES", changed);
         let server = server_with_policy("[security]\nallowed_sessions = [\"%1\"]\n");

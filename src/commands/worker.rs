@@ -66,6 +66,8 @@ impl CommandTracker {
         if uncertain {
             lane.owner = Owner::Unconfirmed(id);
             lane.recovery = worker;
+            // Partial input may still be sitting at the prompt. Fail the
+            // backlog now; late proof permits new work, not a delayed replay.
             for waiting in std::mem::take(&mut lane.queue) {
                 reg.records
                     .get_mut(&waiting)
@@ -121,6 +123,8 @@ impl CommandTracker {
         let mut marked = false;
         let mut interrupted = false;
         let code = loop {
+            // Prefer a ready exit both here and during the foreground check:
+            // the pane may already be accepting input for a different job.
             tokio::select! {
                 biased;
                 result = &mut proof => break result,
@@ -206,6 +210,8 @@ impl CommandTracker {
         .await;
     }
 
+    // Mark the attempt before each send, including the first literal chunk.
+    // A later preflight failure cannot prove that earlier input was not typed.
     // r[impl tmux.command.uncertainty]
     fn begin_send(&self, id: CommandId) -> Result<()> {
         let mut reg = self.lock();

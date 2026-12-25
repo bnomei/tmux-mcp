@@ -258,6 +258,8 @@ impl TmuxMcpServer {
             Ok(key) => key,
             Err((code, message)) => return failure(code, message),
         };
+        // Screen access alone must not reveal even whether the queue is
+        // blocked. Omit both fields rather than reporting an empty queue.
         let summary = self
             .policy
             .check_tool("get-command-result")
@@ -473,6 +475,7 @@ mod tests {
         let server = server("[tools]\nitems = ['get-command-result']");
         let input = Parameters(serde_json::from_value(json!({"paneId":"%1"})).unwrap());
         let replace = async {
+            // The log marks capture start, after the first identity check.
             while log.as_file().metadata().unwrap().len() == 0 {
                 tokio::task::yield_now().await;
             }

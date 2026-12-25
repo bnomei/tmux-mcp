@@ -1,6 +1,7 @@
-//! Interactive input reserves all recipients, including synchronized panes,
-//! until the call returns or is dropped. The lease blocks tracked dispatch
-//! but cannot prevent tmux from changing the recipients between sends.
+//! Interactive input and special keys share a lease on all recipients,
+//! including synchronized panes. The lease blocks tracked dispatch until
+//! the call returns or is dropped. It cannot freeze tmux topology, so each
+//! independent send, including a trailing Enter, rechecks the recipients.
 use super::*;
 /// `send-keys` (feature `interactive`): raw key injection without command tracking.
 #[cfg(feature = "interactive")]
@@ -510,6 +511,8 @@ impl TmuxMcpServer {
 
 #[cfg(feature = "special-keys")]
 impl TmuxMcpServer {
+    // Authorize the named tool, not the underlying tmux send-keys operation.
+    // In particular, send-cancel types Ctrl+C; it does not cancel by command ID.
     async fn send_special_key(
         &self,
         pane_id: &str,

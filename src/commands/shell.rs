@@ -46,6 +46,8 @@ pub(super) fn validate(command: &str) -> Result<()> {
     Ok(())
 }
 
+/// Select wrapper syntax from the foreground program, including login shells.
+/// `Bash` also covers sh-like shells that lack Bash's prompt fallback.
 pub(super) fn dialect(program: &str) -> Option<ShellType> {
     match program.rsplit('/').next()?.trim_start_matches('-') {
         "fish" => Some(ShellType::Fish),
@@ -67,9 +69,9 @@ pub(super) fn wrap(
     let buf_q = tmux::shell_single_quote(&tmux::exit_code_buffer_name(secret));
     let chan_q = tmux::shell_single_quote(&tmux::wait_signal_name(secret));
 
-    // The normal epilogue disarms its own fallback. If Ctrl-C aborts the
-    // whole input line, the shell calls it instead at the next prompt. Keep
-    // the payload at top level so cd, exports and shell options persist.
+    // Bash, Zsh and Fish install a one-shot hook in case Ctrl-C skips the
+    // epilogue. Normal completion removes it before reporting. Keep the
+    // payload at top level so cd, exports and shell options persist.
     let done = format!("__tmux_mcp_done_{secret}");
     let report = format!(
         r#"{tmux_bin} set-buffer -b {buf_q} -- "$__tmux_mcp_ec"; {tmux_bin} wait-for -S {chan_q}; echo "{DONE}{id}_$__tmux_mcp_ec""#
@@ -101,6 +103,9 @@ pub(super) fn wrap(
     )
 }
 
+/// Match DONE against the independently reported exit code. Return the last
+/// 64 KiB on a UTF-8 boundary and flag a missing start or discarded prefix.
+/// Ambiguous text is unavailable, distinct from a verified empty excerpt.
 // r[impl tmux.command.capture]
 pub(super) fn extract(
     text: &str,
@@ -174,6 +179,8 @@ pub(super) async fn capture(
 ) -> Option<(String, bool)> {
     let max = config.capture_max_lines.clamp(1, 16_000);
     let initial = config.capture_initial_lines.clamp(1, max);
+    // The shell signals before printing DONE, so even a full history scan
+    // can race the marker. Retry here, never on a later result read.
     for lines in [initial, max, max] {
         if let Ok(text) = tmux::capture_pane(
             &key.pane,

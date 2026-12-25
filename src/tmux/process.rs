@@ -36,15 +36,21 @@ impl Drop for Client {
     }
 }
 
+/// Run a remote filesystem helper with the same client budget as tmux.
+/// The caller supplies the SSH destination and already-quoted remote command.
 pub(super) async fn ssh(args: Vec<String>) -> Result<Output> {
     let mut command = Command::new("ssh");
     command.args(args);
     run(command, None, None).await
 }
 
-/// The deadline includes waiting for a client slot and transferring data.
-/// A nonzero exit is returned for the caller to interpret. With `path`, stdout
-/// goes directly to that local file and the returned stdout vector stays empty.
+/// Share eight client slots across sockets and transports. The 30-second
+/// deadline includes queueing and data transfer. Omitted input uses null stdin.
+/// With `path`, stdout creates or truncates a local file instead of filling
+/// the returned vector. The caller owns cleanup even on failure.
+///
+/// Spawn, I/O and timeout failures return [`Error::Tmux`]. A nonzero exit is
+/// returned for the caller to interpret, even if the stdin upload also failed.
 pub(super) async fn run(
     command: Command,
     input: Option<&[u8]>,
@@ -63,8 +69,8 @@ pub(super) async fn run(
     })?
 }
 
-/// Keep long-lived signal waits out of the pool so clients that trigger
-/// the signals can still acquire slots.
+/// Wait without a deadline or pool slot so clients that trigger the signal
+/// can still run. The caller owns cancellation and interprets the exit status.
 pub(super) async fn wait_for_signal(command: Command) -> Result<Output> {
     collect(command, None, None).await
 }

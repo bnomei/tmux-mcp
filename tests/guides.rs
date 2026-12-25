@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
-//! Run the stdio server outside the checkout to verify it serves embedded skills.
-//! A scripted tmux supplies changing session visibility and records unexpected
-//! operations so guide reads and handoffs can be checked without a real server.
+//! Exercise embedded skills, resource discovery and Session Handoff over stdio.
+//! Guide visibility depends on tool permissions even when the default socket
+//! is off limits. Handoff choices depend on the live session inventory.
 
 use rmcp::model::SkillResource;
 use serde_json::{json, Value};
@@ -13,6 +13,9 @@ use tokio::process::{Child, ChildStdout, Command};
 const BUFFER: &str = "skill://tmux-buffer-explorer/SKILL.md";
 const COMMAND: &str = "skill://tmux-via-mcp/SKILL.md";
 
+/// The child's working directory doubles as its entire `PATH`, keeping checkout
+/// files out of relative lookups and routing tmux calls through the script.
+/// The script logs unexpected operations even if the server handles their errors.
 struct Server {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
@@ -321,6 +324,7 @@ async fn handoff_rechecks_choices_and_never_reads_or_types_terminal_text() {
         server.rpc("prompts/get", denied).await["error"]["code"],
         -32602
     );
+    // Rename the session without changing its ID, then replay the accepted form.
     fs::write(server.dir.path().join("moved"), "").unwrap();
     assert_eq!(
         server.rpc("prompts/get", request).await["error"]["code"],

@@ -1,5 +1,7 @@
-//! Paste buffer tools scope reads and searches to a tmux socket. File transfers
-//! also resolve the path and allowed directories on the host running tmux.
+//! Paste buffers belong to a tmux server, not to an individual pane or session.
+//! File transfers resolve paths and allowed directories on the host running
+//! tmux. Searches pass absolute byte cursors to the tmux adapter; `protocol`
+//! handles request cancellation and progress notifications.
 use super::*;
 /// `show-buffer`: read a paste buffer with optional byte window.
 #[derive(Debug, Deserialize, JsonSchema)]

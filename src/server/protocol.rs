@@ -1,6 +1,6 @@
 //! MCP discovery and request dispatch through the policy-filtered router.
 //! Resource subscriptions compare visible topology around successful tool
-//! mutations on the default socket, not changes made directly in tmux.
+//! mutations on the default socket. There is no background tmux watcher.
 use super::*;
 use rmcp::handler::server::{common::reject_cursor, tool::ToolCallContext};
 use rmcp::model::*;
@@ -244,6 +244,8 @@ impl ServerHandler for TmuxMcpServer {
         let Some(after) = self.visible_topology().await else {
             return Ok(result);
         };
+        // A removed tree changes the catalog but has no readable update.
+        // A rename can change a tree without changing its ID-based URI.
         let sessions = after
             .trees
             .iter()
@@ -268,6 +270,8 @@ impl ServerHandler for TmuxMcpServer {
         )
     }
     async fn update_task(&self, request: UpdateTaskParams, ctx: Context) -> Reply<()> {
+        // Only the tracker advances command state. Acknowledge an authorized
+        // update without writing client-supplied state to the command record.
         self.native_record(&ctx, &request.task_id, "get-command-result")
             .await?;
         Ok(())

@@ -1,13 +1,14 @@
-//! Distinguish configuration, authorization and tmux failures from shell outcomes.
-//!
-//! Shell exit codes belong to [`crate::commands::CommandSnapshot`], even on failure.
-//! A lookup error alone says nothing about whether the pane still exists.
-
 #![allow(dead_code)]
+
+//! Distinguish operation failures from the outcome of a tracked command.
+//!
+//! A successful lookup can return a [`crate::commands::CommandSnapshot`] with
+//! a nonzero exit code or a tracking error. A failed lookup gives no such
+//! evidence and does not by itself establish that the pane was destroyed.
 
 use thiserror::Error;
 
-/// Convenience result type for tmux-mcp-rs operations.
+/// Result of a policy check, tracker request or tmux operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Failures reported by the Rust API when it cannot perform an operation.
@@ -16,10 +17,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// caller input or process diagnostics; review them before logging or sharing.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// Configuration file IO or TOML/schema failure (including invalid regex patterns).
+    /// Reading settings, parsing TOML or compiling a policy failed.
     #[error("config error: {message}")]
     Config {
-        /// The setting, expression or file operation that prevented startup.
+        /// The setting, expression or file operation that failed validation or loading.
         message: String,
     },
 
@@ -30,14 +31,15 @@ pub enum Error {
         message: String,
     },
 
-    /// The tmux operation failed locally or over SSH.
+    /// The local or SSH client could not confirm the tmux operation.
+    /// A transport failure after dispatch does not rule out side effects.
     #[error("tmux error: {message}")]
     Tmux {
         /// Process diagnostics or the operation that could not be confirmed.
         message: String,
     },
 
-    /// Tabular or marker output from tmux could not be parsed into DTOs.
+    /// The tmux reply lacked the metadata needed to identify or describe a target.
     #[error("parse error: {message}")]
     Parse {
         /// Why the returned data could not be interpreted.

@@ -289,6 +289,8 @@ impl TmuxMcpServer {
                     }
                 }
                 if name == "lines" {
+                    // Even fixed tail lengths require a visible pane. When
+                    // supplied, the context pane must itself qualify.
                     if ids.is_empty() {
                         return Ok(CompleteResult::default());
                     }

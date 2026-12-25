@@ -1,5 +1,7 @@
 //! Tracker regressions use a tmux stub to vary pane identity, interrupt races
 //! and exit reporting independently of the keys actually sent.
+//! Short inventory rows omit the window and socket: the stub appends `@1`
+//! and the socket path. An input lease holds dispatch while fixtures change.
 
 use super::*;
 use crate::test_support::TmuxStub;
@@ -169,6 +171,7 @@ async fn total_capacity_protects_live_and_recent_records_then_evicts_oldest() {
     assert!(tracker.submit(spec()).await.is_err());
     tracker.cancel(id).await.unwrap();
     assert!(tracker.submit(spec()).await.is_err());
+    // Cross the five-minute eviction floor without reaching the history TTL.
     tracker
         .lock()
         .records
@@ -477,6 +480,7 @@ async fn capture_is_published_once_and_does_not_hold_lane() {
     let snapshot = terminal(&tracker, id).await;
     assert_eq!(snapshot.status, CommandStatus::Completed);
     assert_eq!(snapshot.output, None);
+    // Make a fresh capture succeed so an accidental recapture would be visible.
     stub.remove_var("TMUX_STUB_CAPTURE_SLEEP_SECS");
     stub.set_var("TMUX_MCP_TEST_COMMAND_ID", id.to_string());
     assert_eq!(tracker.snapshot(id).await.unwrap().output, None);

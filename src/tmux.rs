@@ -1,11 +1,17 @@
+#![allow(dead_code)]
+
 //! Control tmux locally or over SSH and search UTF-8 paste buffers.
 //!
 //! These trusted Rust helpers do not enforce MCP policy or reserve panes with
 //! the command tracker. Callers must authorize targets and paths, coordinate
 //! input, and treat terminal text and diagnostics as untrusted. A timeout or
 //! cancellation can stop the client without undoing a mutation on the server.
-
-#![allow(dead_code)]
+//!
+//! # Process errors
+//! Unless noted otherwise, malformed SSH settings return [`Error::InvalidArgument`];
+//! spawn, I/O, timeout and nonzero exit failures return [`Error::Tmux`]. Each
+//! ordinary client has 30 seconds including queue time and data transfer, not
+//! one deadline for a multi-command operation. Signal waits have no deadline.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +38,7 @@ tokio::task_local! {
 
 // r[impl tmux.buffer.search]
 /// Scope a nonblocking byte-count observer to one search, not the runtime thread.
+/// Reports zero before polling, then cumulative scan bytes, not transfer bytes.
 pub(crate) async fn with_search_progress<F: std::future::Future>(
     callback: impl Fn(u64) + Send + Sync + 'static,
     future: F,
@@ -59,6 +66,8 @@ const FUZZY_MAX_LINE_BYTES: usize = 4_096;
 static APPEND_LOCKS: [tokio::sync::Mutex<()>; 64] =
     [const { tokio::sync::Mutex::const_new(()) }; 64];
 
+// Match ranges index `text`; cursors and output offsets index the original
+// buffer. A file-backed search may retain only a window starting at base_offset.
 #[derive(Clone)]
 struct BufferText<'a> {
     name: String,
@@ -78,13 +87,16 @@ pub struct SearchOptions {
     /// Maximum hits returned across all buffers (default 50).
     pub max_matches: Option<u32>,
     /// Per-buffer budget for literal match starts (default 65,536 bytes).
-    /// Regex and fuzzy searches must fit the whole buffer in this budget.
+    /// Literal lookahead does not count. Regex and fuzzy searches rescan each
+    /// unfinished buffer in full and must fit it in this budget.
     pub max_scan_bytes: Option<u64>,
     /// Score returned matches without necessarily adding fuzzy hits.
     pub include_similarity: bool,
-    /// Supplement exact hits with the best qualifying window per line.
+    /// Supplement exact hits with the best qualifying window per line and
+    /// enable scores. Lines over 4,096 bytes count as skipped for fuzzy hits only.
     pub fuzzy_match: bool,
-    /// Setting a threshold enables fuzzy matching. The default cutoff is 0.8.
+    /// Enable fuzzy matching with a cutoff clamped to 0–1 (default 0.8).
+    /// Exact hits are not filtered by this cutoff.
     pub similarity_threshold: Option<f32>,
     /// Absolute UTF-8 byte offsets by buffer name. Omitted buffers restart at zero.
     pub resume_from_offset: Option<BTreeMap<String, u64>>,
@@ -93,9 +105,9 @@ pub struct SearchOptions {
 /// Search a fixed anchor window with the scoring and hit limits of [`SearchOptions`].
 #[derive(Clone, Debug)]
 pub struct SubsearchOptions {
-    /// Half-window of context around the anchor used as the scan range.
+    /// Bytes on each side of the anchor, also used as the snippet radius.
     pub context_bytes: u32,
-    /// Maximum hits on this page of the anchor window.
+    /// Positive hit limit for this page of the anchor window (default 50).
     pub max_matches: Option<u32>,
     /// Include similarity scores even when only exact matches are requested.
     pub include_similarity: bool,
@@ -157,7 +169,7 @@ struct ScanExecution<'a> {
 
 /// Derive the conventional socket path from the local environment without probing tmux.
 ///
-/// tmux uses `$TMUX_TMPDIR` when set, otherwise `/tmp`, with sockets stored
+/// Use a nonempty UTF-8 `$TMUX_TMPDIR`, otherwise `/tmp`, with sockets stored
 /// under a `tmux-$UID` directory and the default socket named `default`.
 /// Non-Unix targets have no equivalent UID socket convention, so callers must
 /// use an explicit socket or let tmux choose its native default.
@@ -194,6 +206,8 @@ static PROCESS_DEFAULTS: OnceLock<ProcessDefaults> = OnceLock::new();
 /// Pin the effective socket and parsed SSH arguments after applying CLI overrides.
 /// The first successful call wins for the life of the process. Embedders that
 /// omit this call continue to resolve the environment on each operation.
+/// Malformed SSH quoting returns [`Error::InvalidArgument`] without freezing
+/// either setting. Explicit socket overrides still work after freezing.
 pub fn freeze_process_defaults() -> Result<()> {
     let defaults = ProcessDefaults {
         socket: resolve_socket(None),
@@ -219,7 +233,6 @@ pub fn resolve_socket(socket: Option<&str>) -> Option<String> {
     }
 }
 
-/// Get socket arguments for tmux commands.
 fn get_socket_args(socket: Option<&str>) -> Vec<String> {
     match resolve_socket(socket) {
         Some(socket) => vec!["-S".to_string(), socket],
@@ -244,7 +257,6 @@ pub fn parse_ssh_args(value: &str) -> Result<Option<Vec<String>>> {
     }
 }
 
-/// Get SSH arguments for tmux commands.
 fn get_ssh_args() -> Result<Option<Vec<String>>> {
     if let Some(defaults) = PROCESS_DEFAULTS.get() {
         return Ok(defaults.ssh.clone());
@@ -256,6 +268,7 @@ fn get_ssh_args() -> Result<Option<Vec<String>>> {
 }
 
 /// Report whether the effective defaults select SSH without connecting.
+/// Before freezing, malformed `TMUX_MCP_SSH` quoting returns [`Error::InvalidArgument`].
 pub fn ssh_enabled() -> Result<bool> {
     Ok(get_ssh_args()?.is_some())
 }
@@ -322,7 +335,6 @@ fn build_tmux_command(args: &[&str], socket: Option<&str>) -> Result<Command> {
     Ok(command)
 }
 
-/// Spawn local or SSH-wrapped tmux under the global concurrency semaphore.
 async fn run_tmux_with_socket(
     args: &[&str],
     socket: Option<&str>,
@@ -382,12 +394,13 @@ pub async fn execute_tmux_with_socket(args: &[&str], socket: Option<&str>) -> Re
     Ok(String::from_utf8_lossy(&stdout).to_string())
 }
 
-/// Run tmux on the process-default socket (`TMUX_MCP_SOCKET` / platform default).
+/// Run [`execute_tmux_with_socket`] using the process default from [`resolve_socket`].
 pub async fn execute_tmux(args: &[&str]) -> Result<String> {
     execute_tmux_with_socket(args, None).await
 }
 
-/// Resolve a remote path with `realpath` over SSH (requires `TMUX_MCP_SSH`).
+/// Resolve a remote path with `realpath` and trim its lossy UTF-8 output.
+/// Returns [`Error::InvalidArgument`] if SSH is not configured.
 pub async fn canonicalize_remote_path(path: &str) -> Result<String> {
     let mut ssh_args = get_ssh_args()?.ok_or_else(|| Error::InvalidArgument {
         message: "remote path canonicalization requires TMUX_MCP_SSH".to_string(),
@@ -407,6 +420,7 @@ pub async fn canonicalize_remote_path(path: &str) -> Result<String> {
 
 /// Run `test -L` over SSH. A false result does not establish that the path
 /// exists, and the check does not protect a subsequent open from replacement.
+/// Requires SSH. Only exit status 1 means false; other failures are errors.
 pub async fn remote_path_is_symlink(path: &str) -> Result<bool> {
     remote_path_test("-L", path).await
 }
@@ -431,7 +445,8 @@ async fn remote_path_test(flag: &str, path: &str) -> Result<bool> {
     }
 }
 
-/// Create a remote directory with `mkdir -p` over SSH.
+/// Create missing remote directories with `mkdir -p` over SSH.
+/// Returns [`Error::InvalidArgument`] if SSH is not configured.
 pub async fn create_remote_dir(path: &str) -> Result<()> {
     let mut ssh_args = get_ssh_args()?.ok_or_else(|| Error::InvalidArgument {
         message: "remote directory creation requires TMUX_MCP_SSH".to_string(),
@@ -451,7 +466,8 @@ pub async fn create_remote_dir(path: &str) -> Result<()> {
 
 /// Probe whether a tmux server answers on the effective socket.
 ///
-/// Distinguishes "no server" from "server up but empty session list".
+/// Only a “no server running” diagnostic means `false`. “No sessions” still
+/// means the server answered; other failures propagate.
 pub async fn is_tmux_running() -> Result<bool> {
     match execute_tmux(&["list-sessions", "-F", "#{session_name}"]).await {
         Ok(_) => Ok(true),
@@ -485,7 +501,8 @@ pub async fn tmux_version() -> Option<(u32, u32)> {
     parse_tmux_version(&output)
 }
 
-/// Parse `list-sessions -F '#{session_id}\t#{session_name}\t#{?session_attached,1,0}\t#{session_windows}'`
+/// Parse four tab-separated fields: session ID, name, attached flag (`1`),
+/// and window count. Skip other row shapes; invalid counts become zero.
 pub fn parse_sessions(output: &str) -> Vec<Session> {
     if output.is_empty() {
         return Vec::new();
@@ -509,7 +526,8 @@ pub fn parse_sessions(output: &str) -> Vec<Session> {
         .collect()
 }
 
-/// Parse `list-windows -F '#{window_id}\t#{window_name}\t#{?window_active,1,0}'`
+/// Associate each three-field row (window ID, name, active flag `1`) with
+/// the supplied session target. Skip rows with missing or extra tabs.
 pub fn parse_windows(output: &str, session_id: &str) -> Vec<Window> {
     if output.is_empty() {
         return Vec::new();
@@ -533,7 +551,8 @@ pub fn parse_windows(output: &str, session_id: &str) -> Vec<Window> {
         .collect()
 }
 
-/// Parse `list-panes -F '#{pane_id}\t#{pane_title}\t#{?pane_active,1,0}'`
+/// Associate each three-field row (pane ID, title, active flag `1`) with the
+/// supplied window target. Skip malformed rows, including titles containing tabs.
 pub fn parse_panes(output: &str, window_id: &str) -> Vec<Pane> {
     if output.is_empty() {
         return Vec::new();
@@ -605,7 +624,9 @@ fn parse_created_window_line(output: &str, fallback_session_id: &str) -> Option<
     }
 }
 
-/// Parse `list-clients -F '#{client_tty}\t#{client_name}\t#{client_session}\t#{client_pid}\t#{?session_id,1,0}'`
+/// Parse five tab-separated fields: TTY, client name, session name, PID and
+/// attached flag (`1`). Skip other row shapes but preserve empty control-client
+/// TTYs and report unparseable PIDs as `None`.
 pub fn parse_clients(output: &str) -> Vec<ClientInfo> {
     if output.is_empty() {
         return Vec::new();
@@ -630,7 +651,9 @@ pub fn parse_clients(output: &str) -> Vec<ClientInfo> {
         .collect()
 }
 
-/// Parse `list-buffers -F '#{buffer_name}\t#{buffer_size}\t#{buffer_created}'`
+/// Parse tab-separated buffer name, byte length and creation time. Skip other
+/// row shapes without renumbering later rows. Invalid sizes become zero and
+/// invalid timestamps become `None`.
 pub fn parse_buffers(output: &str) -> Vec<BufferInfo> {
     if output.is_empty() {
         return Vec::new();
@@ -658,7 +681,8 @@ pub fn parse_buffers(output: &str) -> Vec<BufferInfo> {
         .collect()
 }
 
-/// Enumerate sessions on a socket via tab-formatted `list-sessions`.
+/// List sessions using [`parse_sessions`]. Unlike [`is_tmux_running`], this
+/// propagates a “no server running” error.
 pub async fn list_sessions(socket: Option<&str>) -> Result<Vec<Session>> {
     let format = "#{session_id}\t#{session_name}\t#{?session_attached,1,0}\t#{session_windows}";
     let output = execute_tmux_with_socket(&["list-sessions", "-F", format], socket).await?;
@@ -671,7 +695,8 @@ pub async fn find_session_by_name(name: &str, socket: Option<&str>) -> Result<Op
     Ok(sessions.into_iter().find(|s| s.name == name))
 }
 
-/// Enumerate windows for a session target (`-t session_id`).
+/// List windows in tmux order. [`parse_windows`] copies the supplied session
+/// target into each result rather than resolving it to a canonical ID.
 pub async fn list_windows(session_id: &str, socket: Option<&str>) -> Result<Vec<Window>> {
     let format = "#{window_id}\t#{window_name}\t#{?window_active,1,0}";
     let output =
@@ -679,7 +704,8 @@ pub async fn list_windows(session_id: &str, socket: Option<&str>) -> Result<Vec<
     Ok(parse_windows(output.trim(), session_id))
 }
 
-/// Enumerate panes for a window target (`-t window_id`).
+/// List panes for a window target. [`parse_panes`] can omit malformed rows,
+/// so absence from this list alone does not establish pane destruction.
 pub async fn list_panes(window_id: &str, socket: Option<&str>) -> Result<Vec<Pane>> {
     let format = "#{pane_id}\t#{pane_title}\t#{?pane_active,1,0}";
     let output =
@@ -688,6 +714,7 @@ pub async fn list_panes(window_id: &str, socket: Option<&str>) -> Result<Vec<Pan
 }
 
 /// Preserve window order and batch pane discovery within the authorized session.
+/// Reject a malformed pane inventory or a listed window missing from the second read.
 pub(crate) async fn session_windows(
     session: &str,
     socket: Option<&str>,
@@ -746,6 +773,7 @@ pub(crate) async fn session_windows(
         .collect()
 }
 
+/// Raw Pane Inspector snapshot before the server applies its row and byte caps.
 pub(crate) struct PaneCapture {
     pub window_id: String,
     pub session_id: String,
@@ -757,6 +785,7 @@ pub(crate) struct PaneCapture {
 
 /// Collect geometry and the screen in a single tmux client. Only the first
 /// line is metadata; tabs and header-like text in the pane are ordinary data.
+/// The caller must pass a pane ID: a different ID or malformed header is a parse error.
 pub(crate) async fn inspect_capture(
     pane: &str,
     lines: u32,
@@ -808,7 +837,10 @@ pub(crate) async fn inspect_capture(
 
 /// Capture untrusted screen and scrollback text, not a particular command's output.
 /// Either explicit bound overrides `lines`; otherwise capture up to `lines`
-/// history rows (default 200) plus the visible screen. `colors` retains escapes.
+/// history rows (default 200) plus the visible screen. Negative bounds address
+/// history; omitted bounds in an explicit range default to screen top or bottom.
+/// `colors` retains escapes and `join` joins wrapped rows. The returned text is
+/// not trimmed or subject to the Pane Inspector's byte cap.
 pub async fn capture_pane(
     pane_id: &str,
     lines: Option<u32>,
@@ -888,7 +920,8 @@ pub async fn show_buffer(name: Option<&str>, socket: Option<&str>) -> Result<Str
     Ok(String::from_utf8_lossy(&stdout).to_string())
 }
 
-/// Read a paste buffer as raw bytes without UTF-8 validation.
+/// Read the entire named or top paste buffer without UTF-8 validation.
+/// As with [`execute_tmux_with_socket`], empty stdout falls back to stderr.
 pub async fn show_buffer_bytes(name: Option<&str>, socket: Option<&str>) -> Result<Vec<u8>> {
     let mut args = vec!["show-buffer"];
     let name = name.map(|s| metadata_arg(s, false));
@@ -919,6 +952,7 @@ pub async fn show_buffer_to_file(
 /// Fetch the whole buffer into memory, then decode a byte slice as lossy UTF-8.
 /// The limit (default 65,536 bytes) bounds the slice, not the transfer. Cutting
 /// through a multibyte character can introduce replacement characters.
+/// The offset defaults to zero. A zero limit or offset at or past EOF yields empty text.
 pub async fn show_buffer_slice(
     name: Option<&str>,
     offset_bytes: Option<u64>,
@@ -971,7 +1005,9 @@ pub async fn save_buffer(name: &str, path: &str, socket: Option<&str>) -> Result
 }
 
 /// Replace a paste buffer from a caller-authorized file on the tmux host.
-/// Reject empty files before loading because tmux would leave the buffer unchanged.
+/// An empty file would leave the buffer unchanged, so a failed size check
+/// (zero length locally or `test -s` status 1 remotely) returns [`Error::InvalidArgument`].
+/// The check and load are separate operations, not a snapshot of the file.
 pub async fn load_buffer(name: &str, path: &str, socket: Option<&str>) -> Result<()> {
     let nonempty = if ssh_enabled()? {
         remote_path_test("-s", path).await?
@@ -1024,8 +1060,9 @@ pub async fn set_buffer(name: &str, content: &str, socket: Option<&str>) -> Resu
 /// Append UTF-8 text to an existing paste buffer (creates the buffer when missing).
 ///
 /// Calls for the same socket and name serialize within this process, but other
-/// writers can race the read and replacement. Large local buffers use a temporary
-/// file. Over SSH the entire buffer is downloaded and uploaded again.
+/// writers can race the read and replacement. Existing bytes need not be UTF-8.
+/// Local buffers over 256 KiB use a temporary file. Over SSH the entire buffer
+/// is downloaded and uploaded again. Creating an empty buffer is an error.
 pub async fn append_buffer(name: &str, content: &str, socket: Option<&str>) -> Result<()> {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (resolve_socket(socket), name).hash(&mut hash);
@@ -1064,7 +1101,7 @@ pub async fn append_buffer(name: &str, content: &str, socket: Option<&str>) -> R
 
 /// Rename a paste buffer, replacing any existing destination. On older tmux
 /// versions replacement uses a copy followed by a separate delete, so both
-/// names can remain if deletion fails.
+/// names can remain if deletion fails. Identical names still require a source.
 pub async fn rename_buffer(from: &str, to: &str, socket: Option<&str>) -> Result<()> {
     if from == to {
         if list_buffers(socket).await?.iter().any(|b| b.name == from) {
@@ -1792,9 +1829,16 @@ fn search_texts(
     })
 }
 
-/// Search UTF-8 text without contacting tmux. Match offsets and cursors count
-/// bytes from the start of `text`. Empty queries, zero-length regex hits and
-/// cursors that split a UTF-8 character are errors.
+/// Search UTF-8 text without contacting tmux. Hits are ordered by byte offset,
+/// not similarity. Resume with the returned map while `truncated_buffers` is
+/// nonempty. A literal hit starting on this page can extend past its scan limit.
+///
+/// # Errors
+/// Returns [`Error::InvalidArgument`] for an empty query, invalid regex or
+/// zero-length regex hit, unsupported scoring, a zero hit limit, or a cursor
+/// not naming a UTF-8 boundary in this buffer. The scan budget must be positive
+/// and cover the next character for literal search or the whole unfinished
+/// buffer for regex or fuzzy search.
 pub fn search_text(
     buffer_name: &str,
     text: &str,
@@ -2006,6 +2050,13 @@ fn subsearch_text_view(
 /// Search an anchor and its surrounding context without contacting tmux.
 /// The anchor offset and length count bytes. Window edges round outward to
 /// whole UTF-8 characters. Regex anchors refer to this window even on resume.
+/// Zero-width hits are allowed, including at the window end. Only a truncated
+/// page returns a cursor; pass its absolute offset with the same anchor.
+///
+/// # Errors
+/// Returns [`Error::InvalidArgument`] for an anchor starting past EOF, a cursor
+/// outside the window or inside a character, an empty query, invalid regex,
+/// unavailable scoring or a zero hit limit. An anchor extending past EOF is clipped.
 pub fn subsearch_text(
     buffer: &str,
     text: &str,
@@ -2095,6 +2146,12 @@ async fn load_buffer_window(
 /// While `truncated_buffers` is nonempty, pass the entire `resume_from_offset`
 /// map back with the same query and buffers. Cursors are byte positions, not
 /// snapshots: changes between calls can skip or repeat hits.
+///
+/// # Errors
+/// The validation rules of [`search_text`] apply to every selected buffer.
+/// Unknown cursor names and invalid UTF-8 inside a loaded window return
+/// [`Error::InvalidArgument`]. A failed fetch or temporary file operation
+/// aborts the entire page rather than returning partial results.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_buffers(
     names: Option<Vec<String>>,
@@ -2209,7 +2266,9 @@ pub async fn search_buffers(
 /// Search around a prior match in the current paste buffer. The anchor is a
 /// byte range, not a check that the original match still exists. Fetching uses
 /// the same local temporary file threshold as [`search_buffers`]; offsets remain
-/// absolute as in [`subsearch_text`].
+/// absolute as in [`subsearch_text`]. Its validation rules apply here too.
+/// Invalid UTF-8 inside the loaded window returns [`Error::InvalidArgument`];
+/// fetch and temporary file failures propagate as [`Error::Tmux`].
 #[allow(clippy::too_many_arguments)]
 pub async fn subsearch_buffer(
     buffer: &str,
@@ -2277,7 +2336,9 @@ pub async fn subsearch_buffer(
     Ok(result)
 }
 
-/// Fetch pane cwd/command/size/pid via `display-message` (used for targeting and shell detection).
+/// Read pane metadata for targeting and shell detection. Too few fields return
+/// [`Error::Parse`]; invalid dimensions become zero and an invalid PID becomes
+/// `None`. Embedded tabs in untrusted titles or paths can shift later fields.
 pub async fn pane_info(pane_id: &str, socket: Option<&str>) -> Result<PaneInfo> {
     let format = "#{pane_id}\t#{window_id}\t#{session_id}\t#{?pane_active,1,0}\t#{pane_title}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{?pane_in_mode,1,0}";
     let output =
@@ -2304,7 +2365,8 @@ pub async fn pane_info(pane_id: &str, socket: Option<&str>) -> Result<PaneInfo> 
     }
 }
 
-/// Fetch window layout/zoom/active-pane metadata via `display-message`.
+/// Read layout, zoom and active pane from `display-message`. Too few fields
+/// return [`Error::Parse`]; invalid pane counts and dimensions become zero.
 pub async fn window_info(window_id: &str, socket: Option<&str>) -> Result<WindowInfo> {
     let format = "#{window_id}\t#{window_name}\t#{session_id}\t#{?window_active,1,0}\t#{window_layout}\t#{window_panes}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{pane_id}";
     let output =
@@ -2347,7 +2409,8 @@ fn metadata_arg(value: &str, expands_formats: bool) -> String {
 
 /// Create a detached session (`new-session -d`) and return its parsed identity.
 ///
-/// Falls back to `list-sessions` when tmux omits `-P` format output.
+/// If `-P` yields no usable row, look up the exact name. Failure to identify
+/// the session returns [`Error::Tmux`] without undoing creation.
 pub async fn create_session(name: &str, socket: Option<&str>) -> Result<Session> {
     let format = "#{session_id}\t#{session_name}\t#{?session_attached,1,0}\t#{session_windows}";
     let session_arg = format!("-s{}", metadata_arg(name, true));
@@ -2370,7 +2433,8 @@ pub async fn create_session(name: &str, socket: Option<&str>) -> Result<Session>
     })
 }
 
-/// Create a named window in a session; falls back to listing when `-P` output is empty.
+/// Create a named window. Without usable `-P` output the first matching name
+/// wins, which can be ambiguous. A lookup or rename error does not undo creation.
 pub async fn create_window(session_id: &str, name: &str, socket: Option<&str>) -> Result<Window> {
     let format = "#{window_id}\t#{window_name}\t#{?window_active,1,0}";
     let name_arg = format!("-n{}", metadata_arg(name, true));
@@ -2412,8 +2476,10 @@ pub async fn create_window(session_id: &str, name: &str, socket: Option<&str>) -
 
 /// Split a pane horizontally or vertically.
 ///
-/// Percent sizes use `-l N%` on tmux 3.1+ and `-p N` on 3.0.
-/// When `-P` format is empty, the new pane is recovered by window-state diff.
+/// Only `horizontal` and `h` select a horizontal split. Sizes 1–99 specify a
+/// percentage (`-l N%`, falling back to `-p N` on tmux 3.0); others use tmux's
+/// default. Without usable `-P` output, try a new pane ID then an active sibling.
+/// Concurrent changes can make this ambiguous. Lookup failure does not undo the split.
 pub async fn split_pane(
     pane_id: &str,
     direction: Option<&str>,
@@ -2488,7 +2554,7 @@ pub async fn kill_window(window_id: &str, socket: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Destroy a single pane target.
+/// Destroy a pane, also removing its window if it was the last pane.
 pub async fn kill_pane(pane_id: &str, socket: Option<&str>) -> Result<()> {
     execute_tmux_with_socket(&["kill-pane", "-t", pane_id], socket).await?;
     Ok(())
@@ -2528,6 +2594,7 @@ pub async fn wait_for_signal(channel: &str, socket: Option<&str>) -> Result<()> 
 
 /// A successful wait alone is not exit proof. Read the private buffer in the
 /// same client, leaving it intact for recovery if the connection drops.
+/// Return `None` on any failure or if the report is not a byte-sized exit status.
 pub(crate) async fn wait_for_exit(secret: &str, socket: Option<&str>) -> Option<i32> {
     let channel = wait_signal_name(secret);
     let buffer = exit_code_buffer_name(secret);
@@ -2548,7 +2615,8 @@ pub(crate) async fn wait_for_exit(secret: &str, socket: Option<&str>) -> Option<
         .map(i32::from)
 }
 
-/// Read a private exit-code buffer written by a tracked command wrapper.
+/// Read a tracked command's exit-code buffer without consuming it. This parses
+/// any signed `i32`; malformed content returns [`Error::Tmux`].
 pub async fn read_exit_code_buffer(secret: &str, socket: Option<&str>) -> Result<i32> {
     let name = exit_code_buffer_name(secret);
     let raw = show_buffer(Some(&name), socket).await?;
@@ -2558,7 +2626,8 @@ pub async fn read_exit_code_buffer(secret: &str, socket: Option<&str>) -> Result
     })
 }
 
-/// Delete a private exit-code buffer if present (best-effort).
+/// Remove a tracked command's exit-code buffer. Suppresses tmux diagnostics
+/// containing `buffer`, `not found` or `can't find`; success is not deletion proof.
 pub async fn delete_exit_code_buffer(secret: &str, socket: Option<&str>) -> Result<()> {
     let name = exit_code_buffer_name(secret);
     match delete_buffer(&name, socket).await {
@@ -2574,7 +2643,7 @@ pub async fn delete_exit_code_buffer(secret: &str, socket: Option<&str>) -> Resu
     }
 }
 
-/// Build `tmux -S <socket>` argv fragment for embedding in a pane shell command.
+/// Build a shell fragment with a quoted socket path for a tracked command.
 ///
 /// Returns bare `tmux` when no socket is resolved. The command runs inside
 /// the pane, so it needs no SSH prefix even for a remote target.
@@ -2585,7 +2654,8 @@ pub fn shell_tmux_prefix(socket: Option<&str>) -> String {
     }
 }
 
-/// Single-quote a string for POSIX/fish shell embedding.
+/// Quote one POSIX shell word, including embedded apostrophes. This is shell
+/// syntax, not an argv value or an escape for tmux format expansion.
 pub fn shell_single_quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('\'');
@@ -2615,6 +2685,8 @@ pub async fn send_keys(
     .await
 }
 
+/// Recheck the caller's authority immediately before each send, not just
+/// before the first chunk. A failed check stops subsequent input only.
 pub(crate) async fn send_keys_checked<F: std::future::Future<Output = Result<()>>>(
     pane_id: &str,
     keys: &str,
@@ -2648,6 +2720,7 @@ pub(crate) async fn send_keys_checked<F: std::future::Future<Output = Result<()>
 }
 
 /// Parse whitespace-separated hex tokens into two-digit lowercase bytes for `send-keys -H`.
+/// Returns [`Error::Tmux`] for no tokens, tokens longer than two bytes or invalid hex.
 pub fn parse_hex_tokens(hex: &str) -> Result<Vec<String>> {
     let mut tokens = Vec::new();
     for raw in hex.split_whitespace() {
@@ -2680,6 +2753,7 @@ pub async fn send_keys_hex(pane_id: &str, hex: &str, socket: Option<&str>) -> Re
     send_hex_checked(pane_id, &tokens, socket, || std::future::ready(Ok(()))).await
 }
 
+/// Send prevalidated [`parse_hex_tokens`] output, rechecking recipients per chunk.
 pub(crate) async fn send_hex_checked<F: std::future::Future<Output = Result<()>>>(
     pane_id: &str,
     tokens: &[String],
@@ -2707,6 +2781,8 @@ pub async fn paste_text(pane_id: &str, content: &str, socket: Option<&str>) -> R
     paste_text_checked(pane_id, content, socket, std::future::ready(Ok(()))).await
 }
 
+/// Recheck recipients after staging, before delivery. A denied check follows
+/// the same best-effort cleanup path as a failed paste.
 pub(crate) async fn paste_text_checked(
     pane_id: &str,
     content: &str,
@@ -2747,6 +2823,7 @@ pub(crate) async fn paste_text_checked(
 }
 
 /// Resolve the session context for the default client via `display-message`.
+/// Returns [`Error::Tmux`] when no session row can be parsed.
 pub async fn get_current_session(socket: Option<&str>) -> Result<Session> {
     let format = "#{session_id}\t#{session_name}\t#{?session_attached,1,0}\t#{session_windows}";
     let output = execute_tmux_with_socket(&["display-message", "-p", format], socket).await?;
@@ -2776,7 +2853,10 @@ pub async fn select_pane(pane_id: &str, socket: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Grow/shrink a pane by direction+amount or set absolute width/height.
+/// Resize in terminal cells. Either absolute dimension overrides direction
+/// and amount. Otherwise supply `left`, `right`, `up`, `down` or its lowercase
+/// initial; missing or unknown directions return [`Error::InvalidArgument`].
+/// An omitted relative amount leaves the step size to tmux.
 pub async fn resize_pane(
     pane_id: &str,
     direction: Option<&str>,
@@ -2849,7 +2929,9 @@ pub async fn join_pane(
     Ok(())
 }
 
-/// Promote a pane into its own window; falls back to session-state discovery when `-P` is empty.
+/// Promote a pane into its own window in the source session. Without usable
+/// `-P` output, try a new window ID then the requested name. Failure to identify
+/// the window returns [`Error::Tmux`] without moving the pane back.
 pub async fn break_pane(pane_id: &str, name: Option<&str>, socket: Option<&str>) -> Result<Window> {
     let source_pane = pane_info(pane_id, socket).await?;
     let existing_windows: BTreeSet<String> = list_windows(&source_pane.session_id, socket)

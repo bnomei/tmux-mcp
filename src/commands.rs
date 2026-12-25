@@ -77,6 +77,8 @@ impl std::str::FromStr for CommandId {
 
 /// A single line to run in the pane's existing shell, where changes such as
 /// `cd` can persist. Use interactive input separately for keystrokes.
+/// Supply trusted shell code: validation rejects control characters and common
+/// background or comment syntax, but the wrapper executes the line verbatim.
 pub struct CommandSpec {
     pane: String,
     command: String,
@@ -145,6 +147,8 @@ pub struct WaitOutcome {
     pub wait_timed_out: bool,
 }
 
+/// Shared tool and task view. `native` remembers issuance through completion;
+/// it does not indicate whether the current request opted in.
 #[derive(Clone)]
 pub(crate) struct CommandRecord {
     pub execution: CommandExecution,
@@ -179,6 +183,9 @@ impl CommandRecord {
 
 type Reply = oneshot::Sender<Result<CommandExecution>>;
 
+/// Worker state carries what the next transition needs. Only `Executing`
+/// accepts interrupt requests. `Collecting` holds the proven exit privately
+/// until output and status can be published together.
 enum State {
     Queued(Option<u64>),
     Launching { attempted: bool },
@@ -268,6 +275,8 @@ impl Record {
     }
 }
 
+/// Dispatch ownership is independent of result status: a running collector
+/// has given up the pane, while a terminal `outcome_unknown` still blocks it.
 #[derive(Default, PartialEq)]
 enum Owner {
     #[default]
@@ -276,6 +285,8 @@ enum Owner {
     Unconfirmed(CommandId),
 }
 
+/// Only waiting IDs count toward the FIFO limit. An input lease can coexist
+/// with the current owner but prevents the next claim even on an idle pane.
 #[derive(Default)]
 struct Lane {
     owner: Owner,
@@ -348,7 +359,9 @@ fn missing() -> Error {
     invalid("unknown or expired command id")
 }
 
-/// Clones share queues and history. Call [`Self::shutdown`] when finished.
+/// Coordinate tracked commands across panes on one tmux transport.
+/// Clones share queues and history; independently constructed trackers do not
+/// serialize their sends to the same pane. Call [`Self::shutdown`] when finished.
 ///
 /// Direct Rust calls are trusted. For MCP clients, pass a dedicated tracker to
 /// [`crate::serve_stdio`] so the server can enforce its policy on every request.
@@ -540,6 +553,8 @@ impl CommandTracker {
         self.snapshot(id).await
     }
 
+    /// Decide Native Task issuance and copy the result under one lock so a
+    /// completion cannot slip between them. MCP callers authorize separately.
     pub(crate) async fn record(&self, id: &str, issue_native: bool) -> Option<CommandRecord> {
         let mut reg = self.lock();
         reg.expire(self.tracking.completed_retention_minutes);
@@ -629,6 +644,8 @@ impl CommandTracker {
                 return result.map(Some);
             }
         }
+        // Exit proof can close the request channel before the worker replies.
+        // Read the winning transition rather than attempting another interrupt.
         Ok(self.record(command_id, false).await.map(|r| r.execution))
     }
 

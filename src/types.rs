@@ -1,10 +1,16 @@
-//! Snapshots of tmux topology, paste buffers, search results and command status.
+#![allow(dead_code)]
+
+//! Interpret tmux topology, paste buffer searches and tracked command status.
 //!
 //! IDs describe a particular tmux server at observation time. A window can be
-//! linked into several sessions, so a session ID describes the lookup context.
-//! Use [`crate::commands::CommandSnapshot`] for the outcome of a submitted command.
-
-#![allow(dead_code)]
+//! linked into several sessions, so `session_id` identifies the lookup context,
+//! not an exclusive owner. Titles, names and snippets can contain user input.
+//! Treat them as display text, not shell commands.
+//!
+//! [`CommandStatus`] describes the shell submission. A Native Task can finish
+//! with a [`CommandStatus::Failed`] result: the result is ready, but the shell
+//! reported a nonzero exit. See [`crate::commands::CommandSnapshot`] for the
+//! exit code and the separately collected pane excerpt.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -286,7 +292,11 @@ pub enum CommandStatus {
 }
 
 impl CommandStatus {
-    /// Whether the recorded status is final. This does not imply the pane is free.
+    /// Whether the tracker has finished updating this result.
+    ///
+    /// A terminal [`Self::TrackingError`] can still block dispatch when the
+    /// shell outcome is unknown. Conversely, the next command can start while
+    /// this one is still collecting output. Do not use status as a pane lock.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -294,7 +304,8 @@ impl CommandStatus {
         )
     }
 
-    /// Wire string for tools/resources (snake_case serde name).
+    /// Return the serialized status name used in command results, distinct
+    /// from the state of an MCP task carrying that result.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -307,8 +318,9 @@ impl CommandStatus {
     }
 }
 
-/// Internal execution state shared by ordinary tool results and native Tasks.
-/// Only selected fields reach clients. The worker keeps exit proof secrets separate.
+/// Execution data shared by ordinary tool results and Native Tasks.
+/// The dispatcher takes the command text when it starts a worker. Project
+/// selected fields for clients rather than exposing the queued input.
 #[derive(Debug, Clone)]
 pub(crate) struct CommandExecution {
     /// Opaque command id returned by `execute-command`.
@@ -323,8 +335,8 @@ pub(crate) struct CommandExecution {
     /// Final pane excerpt, possibly just a suffix if the start marker scrolled out.
     /// `Some("")` is an empty capture; `None` means no excerpt is available.
     pub output: Option<String>,
-    /// Whether the bounded pane capture could not recover complete output boundaries.
-    /// This is independent of command completion, which is side-channel authoritative.
+    /// Starts true and stays true if capture fails. Only a complete excerpt
+    /// clears it, independently of the exit reported by the shell.
     pub output_truncated: bool,
     /// Human-readable explanation for a pending interrupt, cancellation, or tracking error.
     pub reason: Option<String>,

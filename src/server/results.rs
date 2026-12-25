@@ -1,5 +1,6 @@
 //! Pair readable tool output with structured MCP results. The router supplies
-//! an acknowledgement schema for handlers that return no entity.
+//! an acknowledgement schema for handlers that return no entity. Command
+//! tools and the Pane Inspector define their own result variants and hints.
 use super::buffers::ShowBufferInput;
 use super::topology::CapturePaneInput;
 use super::*;
@@ -53,6 +54,7 @@ pub(super) fn capture(input: &CapturePaneInput, text: &str) -> CallToolResult {
         end: input.end,
         truncated: false,
     };
+    // Keep the empty-screen message out of the machine-readable pane text.
     with_text(
         &capture,
         if text.is_empty() {

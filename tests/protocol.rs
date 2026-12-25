@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
-//! Exercise ordinary commands, native Tasks and resource subscriptions through
-//! the stdio binary against isolated tmux servers. Each request supplies its own
-//! client capabilities so a single connection can exercise both result paths.
+//! Exercise tracked commands, Native Tasks and resource subscriptions over stdio.
+//! Requests on one connection can opt in to Tasks independently. Discovery
+//! must not change how a later ordinary caller collects a command result.
 //! Run with `TMUX_MCP_INTEGRATION=1 cargo test --locked --test protocol`.
 
 use serde_json::{json, Value};
@@ -16,6 +16,8 @@ use std::{
 
 const TASKS: &str = "io.modelcontextprotocol/tasks";
 
+/// Own the socket and shell independently of the MCP child. Restarting only
+/// the child discards its command records without replacing the pane.
 struct Tmux(tempfile::TempDir);
 
 impl Tmux {
@@ -145,6 +147,8 @@ impl Server {
         reply
     }
 
+    /// Wait for one outstanding request, discarding notifications. Subscription
+    /// tests use `send` and `receive` because events can precede the reply.
     fn request(&mut self, method: &str, params: Value, tasks: bool) -> Value {
         self.send(method, params, tasks);
         loop {
@@ -367,6 +371,8 @@ fn test_accepted_command_survives_transient_lookup_failure() {
     }
     use std::os::unix::fs::PermissionsExt;
     let tmux = Tmux::new();
+    // The command itself disables inventory lookups after dispatch. The pane
+    // and exit report remain available while authorization cannot be rechecked.
     let wrapper = tmux.0.path().join("tmux");
     std::fs::write(
         &wrapper,

@@ -1,8 +1,9 @@
-//! Process stubs for unit tests that must not call a real tmux or ssh binary.
+//! Scripted tmux and SSH processes for library and buffer search tests.
+//! The SSH stub runs the supplied command locally through `sh -c`, exercising
+//! remote command quoting without a network connection.
 //!
-//! Keep the fixture alive until child processes finish. It serializes changes
-//! to `PATH` and `TMUX_STUB_*` among fixtures in this process and restores the
-//! environment on drop. The SSH stub runs the supplied remote command locally.
+//! Keep the fixture alive until all child processes finish. Its lock serializes
+//! fixtures in this process, but unrelated tests still see the modified `PATH`.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -14,6 +15,8 @@ use tempfile::TempDir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+// `TMUX_STUB_CHANGE_AT` substitutes inventory rows for just one lookup, so
+// tests can change the target between admission and dispatch without sleeps.
 const TMUX_STUB_SCRIPT: &str = r#"#!/bin/sh
 socket=""
 if [ "$1" = "-u" ]; then shift; fi
@@ -225,7 +228,8 @@ fi
 exec sh -c "$remote_command"
 "#;
 
-/// RAII fixture that serializes env mutation and injects stub `tmux`/`ssh` binaries.
+/// Owns the temporary executables and restores each variable changed through
+/// the fixture to its value before the first edit, including an unset state.
 pub struct TmuxStub {
     _lock: MutexGuard<'static, ()>,
     _dir: TempDir,
@@ -233,7 +237,8 @@ pub struct TmuxStub {
 }
 
 impl TmuxStub {
-    /// Acquire the global env lock, write stubs into a temp dir, and prepend them to `PATH`.
+    /// Prepend the stubs to `PATH` without clearing inherited overrides.
+    /// Do not nest fixtures: acquisition blocks until the previous guard drops.
     pub fn new() -> Self {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new().expect("create temp dir");

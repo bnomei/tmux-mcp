@@ -127,6 +127,7 @@ fn project(record: &CommandRecord, timed_out: bool) -> CallToolResult {
     }
 }
 
+// Discovery advertises support, but only the current request can opt in.
 // r[impl tmux.tasks.negotiation]
 fn opted_in(ctx: &RequestContext<RoleServer>) -> bool {
     ctx.meta.protocol_version() == Some(ProtocolVersion::V_2026_07_28)
@@ -202,6 +203,8 @@ impl TmuxMcpServer {
             Ok(id) => id.to_string(),
             Err(e) => return Ok(rejected("not_sent", e).into()),
         };
+        // Once admitted, a failed observation must still return the command ID.
+        // Reporting it as not sent could lead the client to submit twice.
         // r[impl tmux.command.receipt]
         Ok(self.observe_command(&id, wait, opted_in(&ctx)).await.unwrap_or_else(|_| {
             structured_error_output(&Outcome::AcceptedUnavailable {
@@ -294,6 +297,8 @@ impl TmuxMcpServer {
         }
     }
 
+    // Task IDs reuse command IDs, but a follow-up cannot turn an ordinary
+    // command into a Native Task. Denied and unissued IDs look alike.
     pub(super) async fn native_record(
         &self,
         ctx: &RequestContext<RoleServer>,
