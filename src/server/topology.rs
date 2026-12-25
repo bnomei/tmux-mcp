@@ -631,7 +631,11 @@ impl TmuxMcpServer {
         {
             return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
         }
-        match tmux::kill_session(&input.0.session_id, socket.as_deref()).await {
+        match self
+            .tracker
+            .kill_target("kill-session", &input.0.session_id, socket.as_deref())
+            .await
+        {
             Ok(()) => Ok(results::ack(format!(
                 "Session {} has been killed",
                 input.0.session_id
@@ -670,7 +674,11 @@ impl TmuxMcpServer {
         {
             return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
         }
-        match tmux::kill_window(&input.0.window_id, socket.as_deref()).await {
+        match self
+            .tracker
+            .kill_target("kill-window", &input.0.window_id, socket.as_deref())
+            .await
+        {
             Ok(()) => Ok(results::ack(format!(
                 "Window {} has been killed",
                 input.0.window_id
@@ -706,18 +714,15 @@ impl TmuxMcpServer {
         {
             return Ok(CallToolResult::error(vec![Content::text(format!("{e}"))]));
         }
-        match tmux::kill_pane(&input.0.pane_id, socket.as_deref()).await {
-            Ok(()) => {
-                // The tracker verifies which pane lifetime ended and retains
-                // command history for later result reads.
-                self.tracker
-                    .purge_pane(&input.0.pane_id, socket.as_deref())
-                    .await;
-                Ok(results::ack(format!(
-                    "Pane {} has been killed",
-                    input.0.pane_id
-                )))
-            }
+        match self
+            .tracker
+            .kill_target("kill-pane", &input.0.pane_id, socket.as_deref())
+            .await
+        {
+            Ok(()) => Ok(results::ack(format!(
+                "Pane {} has been killed",
+                input.0.pane_id
+            ))),
             Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
                 "Error killing pane: {e}"
             ))])),

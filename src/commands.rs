@@ -191,6 +191,7 @@ enum State {
 struct Record {
     key: PaneKey,
     sessions: Vec<SessionIdentity>,
+    pane_destroyed: bool,
     view: CommandRecord,
     state: State,
     changes: watch::Sender<()>,
@@ -481,6 +482,7 @@ impl CommandTracker {
             Record {
                 key: key.clone(),
                 sessions: target.sessions,
+                pane_destroyed: false,
                 view: CommandRecord {
                     execution,
                     phase: None,

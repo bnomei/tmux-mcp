@@ -195,10 +195,14 @@ impl CommandTracker {
     // r[impl tmux.policy.scope]
     pub(crate) async fn authorize_command(&self, id: &str, tool: &str) -> Result<()> {
         let id: CommandId = id.parse()?;
-        let (key, sessions) = {
+        let (key, sessions, destroyed) = {
             let reg = self.lock();
             let record = reg.records.get(&id).ok_or_else(missing)?;
-            (record.key.clone(), record.sessions.clone())
+            (
+                record.key.clone(),
+                record.sessions.clone(),
+                record.pane_destroyed,
+            )
         };
         self.check_target(tool, &key.pane, key.socket.as_deref())?;
         if !self
@@ -207,6 +211,9 @@ impl CommandTracker {
             .is_some_and(|p| p.has_session_allowlist())
         {
             return Ok(());
+        }
+        if destroyed {
+            return self.check_sessions(&sessions);
         }
         match self.lookup(&key.pane, key.socket.as_deref()).await? {
             Some(t) if t.key == key => {
@@ -248,34 +255,70 @@ impl CommandTracker {
         Ok(t.foreground)
     }
 
-    /// Never treat failure to reach the server, or removal of one link, as destruction.
-    pub(crate) async fn purge_pane(&self, pane: &str, socket: Option<&str>) -> usize {
-        let socket = self.socket(socket);
-        let candidates: Vec<_> = self
-            .lock()
-            .lanes
-            .keys()
-            .filter(|k| k.pane == pane)
-            .cloned()
-            .collect();
-        if candidates.is_empty() {
-            return 0;
-        }
-        let Ok(rows) = self.inventory(socket.as_deref()).await else {
-            return 0;
-        };
-        let Ok(live) = parse_target(&rows, pane, socket.as_deref()) else {
-            return 0;
-        };
-        let Some((_, server_socket)) = rows.lines().next().and_then(|r| r.rsplit_once('\t')) else {
-            return 0;
-        };
-        let mut count = 0;
-        let mut reg = self.lock();
-        for key in candidates {
-            if key.server_socket != server_socket || live.as_ref().is_some_and(|t| t.key == key) {
+    /// Compare both inventories in one tmux command queue. After the last kill,
+    /// list-sessions succeeds with zero rows even on 3.0; a new client cannot
+    /// distinguish that case from a connection failure. Linked panes survive.
+    // r[impl tmux.command.uncertainty]
+    pub(crate) async fn kill_target(
+        &self,
+        command: &str,
+        target: &str,
+        socket: Option<&str>,
+    ) -> Result<()> {
+        let rows = tmux::execute_tmux_with_socket(
+            &[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pid}\t#{start_time}\t#{pane_pid}\t#{pane_id}\t#{socket_path}",
+                ";",
+                command,
+                "-t",
+                target,
+                ";",
+                "list-sessions",
+                "-F",
+                "live #{W:#{P:#{pane_id} }}",
+            ],
+            socket,
+        )
+        .await?;
+        let mut removed = HashMap::new();
+        for row in rows.lines() {
+            if let Some(live) = row.strip_prefix("live ") {
+                for pane in live.split_whitespace() {
+                    removed.remove(pane);
+                }
                 continue;
             }
+            let fields: Vec<_> = row.splitn(5, '\t').collect();
+            let &[pid, start, shell, pane, path] = fields.as_slice() else {
+                return Ok(());
+            };
+            let (Ok(server_pid), Ok(server_started_at), Ok(pane_pid)) =
+                (pid.parse(), start.parse(), shell.parse())
+            else {
+                return Ok(());
+            };
+            removed.insert(
+                pane,
+                PaneKey {
+                    socket: None,
+                    pane: pane.into(),
+                    server_socket: path.into(),
+                    server_pid,
+                    server_started_at,
+                    pane_pid,
+                },
+            );
+        }
+        let mut reg = self.lock();
+        for record in reg.records.values_mut() {
+            if removed.get(record.key.pane.as_str()) == Some(&record.key) {
+                record.pane_destroyed = true;
+            }
+        }
+        for key in removed.into_values() {
             let Some(lane) = reg.lanes.remove(&key) else {
                 continue;
             };
@@ -289,7 +332,6 @@ impl CommandTracker {
                     }
                     if !r.view.execution.status.is_terminal() {
                         r.tracking_error();
-                        count += 1;
                     }
                 }
             }
@@ -298,10 +340,9 @@ impl CommandTracker {
                     .get_mut(&id)
                     .unwrap()
                     .finish(CommandStatus::TrackingError, Some("not_sent"));
-                count += 1;
             }
         }
-        count
+        Ok(())
     }
 
     /// One inventory per check, including linked sessions, even over SSH.

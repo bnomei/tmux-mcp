@@ -183,6 +183,56 @@ impl Server {
     }
 }
 
+// r[verify tmux.command.uncertainty]
+#[test]
+fn killing_last_target_finishes_active_and_queued_commands() {
+    if std::env::var("TMUX_MCP_INTEGRATION").as_deref() != Ok("1") {
+        return;
+    }
+    for (tool, target, policy) in [
+        ("kill-pane", json!({"paneId":"%0"}), ""),
+        (
+            "kill-window",
+            json!({"windowId":"@0"}),
+            "allowed_sessions=['wire']",
+        ),
+        (
+            "kill-session",
+            json!({"sessionId":"wire"}),
+            "allowed_sessions=['wire']",
+        ),
+    ] {
+        let tmux = Tmux::new();
+        let mut server = tmux.server(policy);
+        let task = server.execute("sleep 30", 0, true);
+        let id = &task["taskId"];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.get(id, 50)["structuredContent"]["phase"] != "executing" {
+            assert!(Instant::now() < deadline, "command never started");
+        }
+        let queued = server.execute("echo queued", 0, false);
+        assert_eq!(queued["structuredContent"]["status"], "queued");
+        if tool == "kill-pane" {
+            // Removing one session link must leave both records live.
+            tmux.run(&["new-session", "-d", "-s", "linked", "-t", "wire"]);
+            let unlink = server.tool("kill-session", json!({"sessionId":"linked"}), false);
+            assert_ne!(unlink["isError"], true, "{unlink}");
+            assert_eq!(server.get(id, 0)["structuredContent"]["phase"], "executing");
+        }
+        let killed = server.tool(tool, target, false);
+        assert_ne!(killed["isError"], true, "{killed}");
+        let result = server.get(id, 500);
+        assert_eq!(
+            result["structuredContent"]["reason"], "outcome_unknown",
+            "{tool}: {result}"
+        );
+        let next = server.get(&queued["structuredContent"]["commandId"], 0);
+        assert_eq!(next["structuredContent"]["reason"], "not_sent", "{next}");
+        let task = server.result("tasks/get", json!({"taskId":id}), true);
+        assert_eq!(task["status"], "completed", "{task}");
+    }
+}
+
 // r[verify tmux.resources.changes]
 #[test]
 fn test_subscription_invalidates_first_and_last_session() {

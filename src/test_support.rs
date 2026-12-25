@@ -53,6 +53,11 @@ case "$cmd" in
     printf '%b' "${TMUX_STUB_LIST_WINDOWS:-@1\tfirst\t1\n@2\tsecond\t0}"
     ;;
   list-panes)
+    if [ "$4" = ';' ]; then
+      printf '1000\t123456\t1234\t%%1\t%s\n' "${socket:-default}"
+      shift 4
+      exec "$0" -S "$socket" "$@"
+    fi
     case "$*" in
       -s\ *)
         printf '%b\n' "${TMUX_STUB_LIST_WINDOWS:-@1\tfirst\t1\n@2\tsecond\t0}" | while read -r window rest; do
