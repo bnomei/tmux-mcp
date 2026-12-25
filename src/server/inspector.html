@@ -7,16 +7,13 @@
 <style>
   :root {
     color-scheme: light dark;
-    --paper: var(--color-background-primary, light-dark(#fff,#171b22));
-    --soft: var(--color-background-secondary, light-dark(#f5f7f9,#212730));
-    --ink: var(--color-text-primary, light-dark(#192331,#edf1f7));
-    --muted: var(--color-text-secondary, light-dark(#566577,#abb9ca));
-    --line: var(--color-border-tertiary, light-dark(#dce2e9,#333d4a));
-    --green: var(--color-text-success, light-dark(#007453,#58dbaf));
-    --blue: light-dark(#2454a0,#a0c5ff);
-    --chrome: color-mix(in srgb,var(--green) 9%,var(--paper));
-    --terminal: light-dark(#fffefa,#0e141b);
-    --warn: var(--color-text-warning, light-dark(#94500b,#ffc07a));
+    --paper: var(--color-background-primary, light-dark(#fff,#18181b));
+    --chrome: var(--color-background-secondary, light-dark(#f4f4f5,#27272a));
+    --ink: var(--color-text-primary, light-dark(#18181b,#fafafa));
+    --muted: var(--color-text-secondary, light-dark(#52525b,#b9b9c1));
+    --line: var(--color-border-tertiary, light-dark(#dedee2,#3f3f46));
+    --accent: #047857;
+    --accent-ink: light-dark(var(--accent),#6ee7b7);
     --mono: var(--font-mono, ui-monospace,monospace);
   }
   [hidden] { display:none !important }
@@ -29,26 +26,24 @@
   header nav { grid-area:1/2/3/3 }
   h1 { margin:0; font-size:15px; font-weight:650; letter-spacing:-.01em; overflow-wrap:anywhere }
   svg { flex:none; height:16px; width:16px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
-  h1 svg { color:var(--green); width:22px; height:22px; fill:currentColor; stroke:none }
-  h1 b { color:var(--green); font: bold 17px var(--mono); letter-spacing:-.04em }
+  h1 svg { width:22px; height:22px; fill:currentColor; stroke:none }
+  h1 b { flex:none; font: bold 17px var(--mono); letter-spacing:-.04em }
   #context { display:flex; flex-wrap:wrap; gap:2px 14px; color:var(--muted); font-size:12px; overflow-wrap:anywhere }
-  #context b { color:var(--green) }
-  #context b.remote { color:var(--blue) }
   #context code { font:600 12px var(--mono); color:var(--ink) }
   #context:empty { display:none }
   button { cursor:pointer; color:inherit; font:inherit; background:transparent; border:1px solid var(--line); border-radius:var(--border-radius-md,8px); min-height:34px; justify-content:center; padding:5px 10px; font-weight:550 }
   button { transition:background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out }
   button:disabled { opacity:.5; cursor:default }
-  :focus-visible { outline:2px solid var(--color-ring-primary,light-dark(#1265b1,#85c5ff)); outline-offset:2px }
+  :focus-visible { outline:2px solid var(--accent-ink); outline-offset:2px }
   nav button { background:var(--paper) }
   #refresh { padding:6px 9px }
-  #refresh[aria-busy=true] { cursor:progress; background:var(--soft); color:var(--green) }
-  #live { min-width:86px; gap:6px }
+  #refresh[aria-busy=true] { cursor:progress; background:var(--chrome); color:var(--accent-ink) }
+  #live { min-width:86px; padding-inline:7px; gap:6px; color:var(--accent-ink) }
   #live:not(.live) .pause, #live.live .play { display:none }
-  #live.live { color:var(--paper); background:var(--green); border-color:var(--green) }
+  #live.live { color:white; background:var(--accent); border-color:var(--accent) }
   @media(hover:hover) {
-    button:enabled:hover { background:var(--soft); border-color:var(--muted) }
-    #live.live:hover { background:color-mix(in srgb,var(--green) 85%,var(--ink)) }
+    button:enabled:hover { background:var(--chrome); border-color:var(--muted) }
+    #live.live:hover { background:color-mix(in srgb,var(--accent) 85%,black) }
     li button:hover { color:var(--ink) }
   }
   button:enabled:not([aria-disabled=true]):active { background:color-mix(in srgb,currentColor 10%,var(--paper)); border-color:currentColor; transition:none }
@@ -60,14 +55,14 @@
     #refresh.turn svg { rotate:180deg }
   }
   /* Keep the vertical inset outside the scrollport so it never reveals a partial row. */
-  article { border-block:1px solid var(--line); padding-block:16px; background:var(--terminal); color:light-dark(#182943,#e7f1ff) }
+  article { border-block:1px solid var(--line); padding-block:16px; background:light-dark(#fff,#101012); color:light-dark(#18181b,#f4f4f5) }
   article:has(pre[hidden]) { display:none }
   pre { margin:0; padding-inline:16px; font:14px/22px var(--mono); max-height:15lh; overflow:auto; tab-size:4; overscroll-behavior:contain }
   /* Reserve the Live viewport once instead of resizing the host for every line. */
   main:has(#live.live) pre { height:var(--live-height,15lh) }
   pre:focus-visible { outline-offset:-3px }
   pre, ol { scrollbar-color:var(--muted) transparent }
-  ::selection { background:color-mix(in srgb,var(--green) 22%,var(--paper)); color:var(--ink) }
+  ::selection { background:color-mix(in srgb,var(--accent-ink) 22%,var(--paper)); color:var(--ink) }
   #notice { display:flex; gap:12px; padding:20px 16px; border-top:1px solid var(--line); overflow-wrap:anywhere }
   #notice svg { flex:none; width:20px; height:20px; color:var(--muted) }
   #notice.warn svg { color:inherit }
@@ -78,7 +73,7 @@
     #notice[data-kind=loading] svg { animation:turn 1s linear infinite }
     @keyframes turn { to { transform:rotate(360deg) } }
   }
-  #jump { margin:12px auto 0; color:var(--green); background:var(--paper) }
+  #jump { margin:12px auto 0; color:var(--accent-ink); background:var(--paper) }
   footer { font-size:12px; color:var(--muted); padding-block:7px; background:var(--chrome); gap:4px 16px }
   #range { font-variant-numeric:tabular-nums; color:var(--ink) }
   #age, time { font-variant-numeric:tabular-nums; white-space:nowrap }
@@ -86,25 +81,31 @@
   #age { margin-left:auto }
   #mode { font-weight:600; color:var(--ink) }
   #mode::before { content:''; width:6px; height:6px; border:1px solid currentColor; border-radius:50% }
-  #mode.live { color:var(--green) }
   #mode.live::before { background:currentColor }
   #state:empty, #range:empty, #omitted:empty { display:none }
   #state.warn { font-weight:700 }
-  .warn, strong.warn { color:var(--warn) }
+  .warn { color:var(--ink); font-weight:600 }
   ol { margin:0; padding:0; max-height:11rem; overflow:auto }
   li { padding-block:3px; border-top:1px solid var(--line); color:var(--muted); font-size:12px }
-  strong { display:flex; align-items:center; gap:7px; font-weight:700; color:var(--green); margin-right:auto; overflow-wrap:anywhere }
-  strong.waiting { color:var(--blue); font-weight:550 }
+  strong { display:flex; align-items:center; gap:7px; font-weight:700; color:var(--ink); margin-right:auto; overflow-wrap:anywhere }
+  strong.waiting { color:var(--muted); font-weight:550 }
   strong:not(.waiting,.warn) svg { fill:currentColor }
-  li:has(.warn) { background:color-mix(in srgb,var(--warn) 8%,var(--paper)) }
+  li:has(.warn) { background:var(--chrome); box-shadow:inset 3px 0 var(--ink) }
   li button { color:var(--muted); font:12px var(--mono); border:0; min-height:28px; padding:3px 5px; overflow-wrap:anywhere }
   li button span { min-width:8ch; user-select:all }
   li [role=status] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
-  li button.copied { color:var(--green) }
+  li button.copied { color:var(--accent-ink) }
   li button:not(.copied) .check, li button.copied .sheets { display:none }
-  @media(max-width:640px) { header nav { grid-row:1 } #context { grid-column:1/-1 } }
-  @media(max-width:450px) { header,footer,li,#notice,pre { padding-inline:12px } nav { gap:5px } article { padding-block:12px } pre { font-size:13px } #live { min-width:74px; padding-inline:6px } h1 { gap:5px; font-size:14px } }
-  @media(max-width:290px) { header { display:flex } }
+  @media(max-width:640px) {
+    header { row-gap:10px; padding-block:12px }
+    header nav { grid-row:1; gap:12px }
+    button { min-height:44px; min-width:44px }
+    li button { min-height:44px }
+    #context { grid-column:1/-1; row-gap:5px }
+  }
+  @media(max-width:450px) { header,footer,li,#notice,pre { padding-inline:12px } article { padding-block:12px } pre { font-size:13px } h1 { gap:5px; font-size:14px } }
+  @media(max-width:350px) { h1 svg { display:none } }
+  @media(max-width:300px) { header { display:flex } }
 </style>
 <main>
   <header>
@@ -144,7 +145,7 @@
     if (host.theme) style.colorScheme = host.theme === 'dark' ? 'dark' : 'light';
     if ('styles' in host) {
       for (const name of ['color-background-primary','color-background-secondary','color-border-tertiary',
-          'color-text-primary','color-text-secondary','color-text-success','color-text-warning','color-ring-primary',
+          'color-text-primary','color-text-secondary',
           'font-sans','font-mono','font-text-sm-size','border-radius-lg','border-radius-md']) {
         style.setProperty('--'+name, host.styles?.variables?.['--'+name] || '');
       }
@@ -186,7 +187,8 @@
   function clock() {
     const seconds = Math.floor((performance.now()-received)/1000);
     const age = seconds < 2 ? 'Just now' : seconds < 60 ? `${seconds}s ago` : `${Math.floor(seconds/60)}m ago`;
-    $('#mode').textContent = !following ? 'Viewing earlier output' : playing ? 'Live' : 'Snapshot';
+    $('#mode').textContent = following ? (playing ? 'Live' : 'Snapshot')
+      : atBottom() ? 'Following paused' : 'Viewing earlier output';
     $('#mode').classList.toggle('live', playing && following);
     $('#elapsed').textContent = !following || received == null ? '' : '· ' + age;
     for (const time of queue.querySelectorAll('time')) {
@@ -217,11 +219,16 @@
     clock();
     if (snapshot && output.hidden) controls();
   }
+  function atBottom() {
+    return output.scrollHeight - output.scrollTop - output.clientHeight < 3;
+  }
   output.onscroll = () => {
     range();
-    const latest = output.scrollLeft === 0 && output.scrollHeight - output.scrollTop - output.clientHeight < 3;
-    if (latest === following) return;
-    if (latest) return follow();
+    if (output.scrollLeft === 0 && atBottom()) {
+      if (!following) follow();
+      return;
+    }
+    if (!following) return;
     following = false;
     jump.hidden = false;
     clock();
@@ -238,7 +245,6 @@
   function showContext(data) {
     const route = document.createElement('b');
     route.textContent = data.remote ? 'SSH' : 'Local';
-    route.classList.toggle('remote', !!data.remote);
     context.replaceChildren(route);
     const socket = args?.socket?.split('/').pop();
     for (const [label, value] of [['Server',data.serverId], ['Socket',socket], ['Session',data.sessionId], ['Window',data.windowId]]) {
@@ -248,7 +254,7 @@
       field.append(label + '\u00a0', code);
       context.append(field);
     }
-    context.append(`${data.width}\u00a0×\u00a0${data.height}`);
+    context.append(`Size\u00a0${data.width}\u00a0×\u00a0${data.height}`);
   }
   function showQueue(items) {
     let position = 0;
@@ -365,7 +371,7 @@
       else if (!following) jump.lastElementChild.textContent = output.textContent !== data.text ? 'New output · Jump to latest' : 'Jump to latest';
       showQueue(data.queue || []);
       state.className = data.blocked ? 'warn' : '';
-      const status = data.blocked ? 'Blocked · outcome unknown' : !data.queue ? 'Queue unavailable' : !data.queue.length ? 'No tracked commands' : `${data.queue.length} tracked`;
+      const status = data.blocked ? 'Queue blocked. Check the pane before retrying.' : !data.queue ? 'Queue unavailable' : !data.queue.length ? 'No tracked commands' : `${data.queue.length} tracked`;
       if (state.textContent !== status) state.textContent = status;
     }
     clock();
