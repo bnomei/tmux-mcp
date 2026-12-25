@@ -505,6 +505,24 @@ async fn test_cancel_command_interrupts_running(
         .expect("list panes");
     let pane_id = &panes[0].id;
 
+    // Cancellation needs a known shell at dispatch. A new pane may still be
+    // running the launcher even though tmux already lists it.
+    let start = Instant::now();
+    loop {
+        let info = tmux::pane_info(pane_id, socket_opt)
+            .await
+            .expect("pane info");
+        if info.current_command == "bash" {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected bash before dispatch, got {:?}",
+            info.current_command
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     let tracker = CommandTracker::with_tracking(
         ShellType::Bash,
         tmux_mcp_rs::commands::TrackingConfig {
