@@ -16,7 +16,7 @@ meta = json.loads(
 )
 for package in meta["packages"]:
     if package["name"] == package_name:
-        print(package["version"])
+        print(package["version"], end="")
         break
 else:
     raise SystemExit(f"package not found in cargo metadata: {package_name}")
