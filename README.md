@@ -93,8 +93,8 @@ Call `inspect-pane` with `{"paneId":"%4","lines":100}` to read the screen as pla
 
 Inspection and refresh require `inspect-pane`, `list-panes` and `capture-pane`. With `get-command-result`, the inspector also shows running and queued commands.
 
-r[tmux.inspector.live]
-Choose **Live** to refresh the visible pane automatically, or **Pause** to stop. Scroll up to hold the current output and use **Jump to latest** to follow again. Refresh checks the original `targetId` and permissions every time. A matching `knownRevision` returns `unchanged: true` without another copy of the output. If access is denied or the pane is gone or replaced, the App clears the snapshot and stops polling.
+r[tmux.inspector.live+2]
+Choose **Live** to refresh the visible pane automatically, or **Pause** to stop. Scroll up or sideways to hold the output while the queue keeps updating. **Jump to latest** returns to the first column and follows new output again. Refresh checks the original `targetId` and permissions every time. A matching `knownRevision` returns `unchanged: true` without another copy of the output. If access is denied or the pane is gone or replaced, the App clears the snapshot and stops polling.
 
 Live uses one read at a time through the host. It polls after 0.5 seconds during execution or changing output, 2 seconds for queued work and 5 seconds when idle. SSH reads run less frequently. Transport failures back off to 30 seconds. The display samples the terminal, so it may miss short-lived output. Use the tracked command result for the actual exit status.
 

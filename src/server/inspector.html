@@ -22,36 +22,40 @@
   header,footer,li,nav,h1,button { display:flex; align-items:center; gap:8px }
   header,footer,li { padding:12px 16px; flex-wrap:wrap }
   header,footer { justify-content:space-between }
-  header section { min-width:0; flex:1 1 145px }
-  h1 { margin:0; font-size:16px; font-weight:650; letter-spacing:-.02em; overflow-wrap:anywhere }
+  header { background:var(--soft); padding-block:10px }
+  header section { min-width:0; flex:1 1 110px; display:flex; align-items:center; flex-wrap:wrap; gap:2px 16px }
+  h1 { margin:0; font-size:14px; font-weight:650; letter-spacing:-.01em; overflow-wrap:anywhere }
   svg { flex:none; height:16px; width:16px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
-  h1 svg { color:var(--green); width:20px; height:20px }
-  #context { color:var(--muted); font-size:12px; margin-top:3px; overflow-wrap:anywhere; text-wrap:balance }
+  h1 svg { color:var(--muted); width:18px; height:18px }
+  #context { color:var(--muted); font-size:12px; overflow-wrap:anywhere; text-wrap:balance }
   #context:empty { display:none }
   button { cursor:pointer; color:inherit; font:inherit; background:transparent; border:1px solid var(--line); border-radius:var(--border-radius-md,8px); min-height:34px; justify-content:center; padding:5px 10px; font-weight:550 }
   button { transition:background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out }
   button:disabled { opacity:.5; cursor:default }
   :focus-visible { outline:2px solid var(--color-ring-primary,light-dark(#1265b1,#85c5ff)); outline-offset:2px }
+  nav button { background:var(--paper) }
   #refresh { padding:6px 9px }
   #refresh[aria-busy=true] { cursor:progress; background:var(--soft); color:var(--green) }
   #live { min-width:86px; gap:6px }
-  #live[aria-pressed=false] .pause, #live[aria-pressed=true] .play { display:none }
-  #live[aria-pressed=true] { color:var(--green); background:color-mix(in srgb,var(--green) 6%,var(--paper)); border-color:color-mix(in srgb,var(--green) 40%,var(--line)) }
-  strong::before { content:''; width:7px; height:7px; border-radius:50%; background:currentColor; flex:none }
+  #live:not(.live) .pause, #live.live .play { display:none }
+  #live.live { color:var(--paper); background:var(--green); border-color:var(--green) }
   @media(hover:hover) {
     button:enabled:hover { background:var(--soft); border-color:var(--muted) }
-    #live[aria-pressed=true]:hover { border-color:currentColor; background:color-mix(in srgb,var(--green) 10%,var(--paper)) }
+    #live.live:hover { background:color-mix(in srgb,var(--green) 85%,var(--ink)) }
     li button:hover { color:var(--ink) }
   }
   button:enabled:not([aria-disabled=true]):active { background:color-mix(in srgb,currentColor 10%,var(--paper)); border-color:currentColor; transition:none }
-  #live[aria-pressed=true]:active { background:var(--green); color:var(--paper) }
+  #live.live:active { background:var(--ink); color:var(--paper) }
   @media(prefers-reduced-motion:no-preference) {
     button svg { transition:scale 120ms ease-out }
     button:enabled:not([aria-disabled=true]):active svg { scale:.88 }
     #refresh svg { transition:scale 120ms ease-out, rotate 280ms cubic-bezier(.16,1,.3,1) }
     #refresh.turn svg { rotate:180deg }
   }
-  pre { margin:0; background:var(--paper); color:var(--ink); border-block:1px solid var(--line); padding:16px; font:13px/1.55 var(--mono); max-height:20rem; overflow:auto; tab-size:4; overscroll-behavior:contain }
+  /* Keep the vertical inset outside the scrollport so it never reveals a partial row. */
+  article { border-block:1px solid var(--line); padding-block:16px; background:light-dark(var(--paper),color-mix(in srgb,var(--paper) 74%,black)) }
+  article:has(pre[hidden]) { display:none }
+  pre { margin:0; padding-inline:16px; font:14px/22px var(--mono); max-height:15lh; overflow:auto; tab-size:4; overscroll-behavior:contain }
   pre:focus-visible { outline-offset:-3px }
   pre, ol { scrollbar-color:var(--muted) transparent }
   ::selection { background:color-mix(in srgb,var(--green) 22%,var(--paper)); color:var(--ink) }
@@ -65,22 +69,27 @@
     #notice[data-kind=loading] svg { animation:turn 1s linear infinite }
     @keyframes turn { to { transform:rotate(360deg) } }
   }
-  #jump { margin:6px auto; color:var(--green) }
-  footer { font-size:12px; color:var(--muted); padding-block:9px; background:var(--soft) }
+  #jump { margin:12px auto 0; color:var(--green); background:var(--paper) }
+  footer { font-size:12px; color:var(--muted); padding-block:7px; background:var(--soft) }
   #age, time { font-variant-numeric:tabular-nums; white-space:nowrap }
+  #age, #mode { display:flex; align-items:center; gap:6px }
   #age { margin-left:auto }
+  #mode { font-weight:600; color:var(--ink) }
+  #mode::before { content:''; width:6px; height:6px; border:1px solid currentColor; border-radius:50% }
+  #mode.live { color:var(--green) }
+  #mode.live::before { background:currentColor }
   #state:empty { display:none }
   .warn, strong.warn { color:var(--warn) }
   ol { margin:0; padding:0; max-height:11rem; overflow:auto }
-  li { padding-block:8px; border-top:1px solid var(--line); color:var(--muted) }
-  strong { display:flex; align-items:center; gap:9px; font-weight:600; color:var(--green); margin-right:auto }
+  li { padding-block:3px; border-top:1px solid var(--line); color:var(--muted); font-size:12px }
+  strong { font-weight:550; color:var(--green); margin-right:auto; overflow-wrap:anywhere }
   strong.waiting { color:var(--muted) }
   li button { color:var(--muted); font:12px var(--mono); border:0; min-height:28px; padding:3px 5px; overflow-wrap:anywhere }
   li button span { min-width:8ch; user-select:all }
   li [role=status] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
   li button.copied { color:var(--green) }
   li button:not(.copied) .check, li button.copied .sheets { display:none }
-  @media(max-width:450px) { header,footer,li,#notice { padding-inline:12px } nav { gap:5px } pre { padding:12px; font-size:12px } }
+  @media(max-width:450px) { header,footer,li,#notice,pre { padding-inline:12px } nav { gap:5px } article { padding-block:12px } pre { font-size:13px } }
 </style>
 <main>
   <header>
@@ -89,7 +98,7 @@
       <button id="refresh" aria-label="Refresh" title="Refresh" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9.3 9.3 0 0 1 16-4l2 3m0-6v6h-6M21 14A9.3 9.3 0 0 1 5 18l-2-3m0 6v-6h6"/></svg>
       </button>
-      <button id="live" aria-pressed="false" disabled>
+      <button id="live" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path class="play" d="M6 4v16l13-8Z"/><path class="pause" stroke-width="3" d="M8 5v14M16 5v14"/></svg>
         <span>Live</span>
       </button>
@@ -100,7 +109,7 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"/></svg>
     <div><b>Loading pane…</b><p id="hint"></p></div>
   </div>
-  <footer hidden><span id="state" role="status"></span><span id="age"></span></footer>
+  <footer hidden><span id="state" role="status"></span><span id="age"><span id="mode"></span><span id="elapsed"></span></span></footer>
   <ol aria-label="Tracked commands"></ol>
 </main>
 <script>
@@ -154,14 +163,16 @@
     if (!notice.hidden && kind === 'unavailable') {
       $('#hint').textContent = playing ? 'Live will retry automatically.' : enabled && args ? 'Use Refresh to try again.' : 'Run inspect-pane again to retry.';
     }
-    live.setAttribute('aria-pressed', String(playing));
+    live.classList.toggle('live', playing);
     live.lastElementChild.textContent = playing ? 'Pause' : 'Live';
     live.title = playing ? 'Pause automatic refresh' : 'Refresh automatically while visible';
   }
   function clock() {
     const seconds = Math.floor((performance.now()-received)/1000);
     const age = seconds < 2 ? 'Just now' : seconds < 60 ? `${seconds}s ago` : `${Math.floor(seconds/60)}m ago`;
-    $('#age').textContent = received == null ? '' : (playing ? 'Live' : 'Snapshot') + ' · ' + age;
+    $('#mode').textContent = !following ? 'Viewing earlier output' : playing ? 'Live' : 'Snapshot';
+    $('#mode').classList.toggle('live', playing && following);
+    $('#elapsed').textContent = !following || received == null ? '' : '· ' + age;
     for (const time of queue.querySelectorAll('time')) {
       const elapsed = Number(time.dataset.ms) + received - measured;
       time.textContent = elapsed < 60000 ? `${(elapsed/1000).toFixed(1)} s` : `${Math.floor(elapsed/60000)}m ${Math.floor(elapsed/1000)%60}s`;
@@ -174,14 +185,18 @@
     jump.lastElementChild.textContent = 'Jump to latest';
     output.textContent = snapshot?.text || '';
     output.hidden = !output.textContent;
+    output.scrollLeft = 0;
     output.scrollTop = output.scrollHeight;
+    clock();
     if (snapshot && output.hidden) controls();
   }
   output.onscroll = () => {
-    const bottom = output.scrollHeight - output.scrollTop - output.clientHeight < 3;
-    if (bottom && !following) follow();
-    following = bottom;
-    jump.hidden = bottom;
+    const latest = output.scrollLeft === 0 && output.scrollHeight - output.scrollTop - output.clientHeight < 3;
+    if (latest === following) return;
+    if (latest) return follow();
+    following = false;
+    jump.hidden = false;
+    clock();
   };
   jump.onclick = () => { follow(); (output.hidden ? refresh : output).focus(); };
   function clear() {
@@ -192,22 +207,25 @@
     context.title = '';
     queue.replaceChildren();
     follow();
-    clock();
   }
   function showQueue(items) {
     let position = 0;
-    const rows = Array.from(queue.children);
+    const rows = new Map(Array.from(queue.children, row => [row.dataset.id, row]));
+    const focused = queue.contains(document.activeElement) && document.activeElement;
     for (const [index, item] of items.entries()) {
-      let row = rows[index];
+      const id = item.commandId;
+      let row = rows.get(id);
+      rows.delete(id);
       if (!row) {
         row = document.createElement('li');
+        row.dataset.id = id;
         row.innerHTML = `<strong></strong><time></time><button><span></span>
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <g class="sheets"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1"/></g>
             <path class="check" d="m4 12 5 5L20 6"/>
           </svg></button><span role="status"></span>`;
-        queue.append(row);
       }
+      if (queue.children[index] !== row) queue.insertBefore(row, queue.children[index] || null);
       const [phase,time,copy,feedback] = row.children;
       const labels = {launching:'Starting', executing:'Running', interrupt_pending:'Interrupt pending', collecting_output:'Collecting output', outcome_unknown:'Outcome unknown'};
       phase.textContent = item.phase === 'queued' ? `Queued · ${++position}` : (labels[item.phase] || item.phase.replaceAll('_',' '));
@@ -215,35 +233,31 @@
       phase.className = item.overdue || ['interrupt_pending','outcome_unknown'].includes(item.phase) ? 'warn' : item.phase === 'queued' ? 'waiting' : '';
       time.dataset.ms = item.elapsedMs;
       time.hidden = item.phase === 'outcome_unknown';
-      const id = item.commandId;
-      if (copy.title !== id) {
+      if (!copy.onclick) {
         copy.title = id;
-        copy.classList.remove('copied');
-        feedback.textContent = '';
         const label = copy.firstChild, short = id.slice(0,8);
         label.textContent = short;
         copy.setAttribute('aria-label', `Copy command ID ${short}`);
         let reset, attempt = 0;
-        copy.onclick = async function write() {
+        copy.onclick = async () => {
           const request = ++attempt;
           clearTimeout(reset);
           feedback.textContent = '';
           try {
             await navigator.clipboard.writeText(id);
           } catch {
-            if (request !== attempt || copy.onclick !== write || !copy.isConnected) return;
+            if (request !== attempt || !copy.isConnected) return;
             copy.classList.remove('copied');
             label.textContent = id;
             getSelection().selectAllChildren(label);
             feedback.textContent = 'Clipboard unavailable. Copy the selected command ID manually.';
             return;
           }
-          if (request !== attempt || copy.onclick !== write) return;
+          if (request !== attempt || !copy.isConnected) return;
           copy.classList.add('copied');
           label.textContent = 'Copied';
           feedback.textContent = 'Command ID copied.';
           reset = setTimeout(() => {
-            if (copy.onclick !== write) return;
             copy.classList.remove('copied');
             label.textContent = short;
             feedback.textContent = '';
@@ -251,7 +265,9 @@
         };
       }
     }
-    for (const row of rows.slice(items.length)) row.remove();
+    for (const row of rows.values()) row.remove();
+    if (focused && !focused.isConnected) (output.hidden ? refresh : output).focus();
+    else if (focused && focused !== document.activeElement) focused.focus({preventScroll:true});
   }
   function schedule(delay) {
     clearTimeout(timer);
@@ -282,7 +298,7 @@
       clear();
       const kind = replaced ? 'replaced' : error?.code || 'unavailable';
       const hints = {
-        denied:'Check the session and pane permissions before trying again.',
+        denied:'Check the session and pane permissions, then ' + (enabled && args ? 'select Refresh.' : 'run inspect-pane again.'),
         gone:'Choose another pane from list-panes.',
         replaced:'Run inspect-pane again to view the new pane.',
       };
@@ -299,7 +315,7 @@
       measured = received;
       target = data.targetId;
       const socket = args?.socket?.split('/').pop();
-      context.textContent = [data.remote && 'SSH',socket,data.sessionId && `Session ${data.sessionId}`,data.windowId && `Window ${data.windowId}`,`${data.width} × ${data.height}`].filter(Boolean).join('  /  ');
+      context.textContent = [data.remote && 'SSH',socket,data.sessionId && `Session\u00a0${data.sessionId}`,data.windowId && `Window\u00a0${data.windowId}`,`${data.width}\u00a0×\u00a0${data.height}`].filter(Boolean).join(' / ');
       context.title = context.textContent;
       $('footer').hidden = false;
       notice.hidden = true;

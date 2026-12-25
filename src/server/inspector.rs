@@ -59,7 +59,7 @@ struct Inspection {
 }
 
 impl Inspection {
-    // r[impl tmux.inspector.live]
+    // r[impl tmux.inspector.live+2]
     fn revision(&self) -> String {
         // Hash only the permitted wire projection. Time passing alone is not a change.
         let mut value = json!(self);
@@ -191,7 +191,7 @@ impl TmuxMcpServer {
     }
 
     // r[impl tmux.pane.inspector]
-    // r[impl tmux.inspector.live]
+    // r[impl tmux.inspector.live+2]
     #[tool(
         name = "inspect-pane",
         title = "Inspect pane",
@@ -404,7 +404,7 @@ mod tests {
         assert!(queue_for("%1", "a").await.unwrap().queue.is_empty());
     }
 
-    // r[verify tmux.inspector.live]
+    // r[verify tmux.inspector.live+2]
     #[tokio::test]
     async fn refresh_checks_target_and_ignores_elapsed_time() {
         let mut stub = TmuxStub::new();
@@ -459,7 +459,7 @@ mod tests {
         }
     }
 
-    // r[verify tmux.inspector.live]
+    // r[verify tmux.inspector.live+2]
     #[tokio::test]
     async fn replacement_during_capture_discards_the_screen_even_without_queue_access() {
         let mut stub = TmuxStub::new();
@@ -488,7 +488,7 @@ mod tests {
         assert!(!result.to_string().contains("private-screen"));
     }
 
-    // r[verify tmux.inspector.live]
+    // r[verify tmux.inspector.live+2]
     #[tokio::test]
     async fn unknown_outcome_is_visible_without_reason_or_command_text() {
         let mut stub = TmuxStub::new();
