@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -59,9 +60,9 @@ static APPEND_LOCKS: [tokio::sync::Mutex<()>; 64] =
     [const { tokio::sync::Mutex::const_new(()) }; 64];
 
 #[derive(Clone)]
-struct BufferText {
+struct BufferText<'a> {
     name: String,
-    text: String,
+    text: Cow<'a, str>,
     base_offset: usize,
     full_len: usize,
 }
@@ -136,9 +137,8 @@ impl MatchRange {
     }
 }
 
-#[derive(Clone)]
-struct BufferScanPlan {
-    buffer: BufferText,
+struct BufferScanPlan<'a> {
+    buffer: &'a BufferText<'a>,
     range: MatchRange,
     /// Absolute byte cursor immediately after the logical page.
     scan_end: usize,
@@ -1111,21 +1111,23 @@ fn best_fuzzy_window(query: &str, line: &str) -> (f32, usize, usize) {
         return (0.0, 0, 0);
     }
 
-    let line_chars: Vec<usize> = line.char_indices().map(|(i, _)| i).collect();
-    if query_chars >= line_chars.len() {
+    // The earliest exact match wins every tie, including on resumed pages.
+    if let Some(start) = line.find(query) {
+        return (1.0, start, query.len());
+    }
+    let mut ends = line
+        .char_indices()
+        .map(|(i, _)| i)
+        .skip(query_chars)
+        .peekable();
+    if ends.peek().is_none() {
         return (similarity_score(query, line), 0, line.len());
     }
 
     let mut best_score = 0.0;
     let mut best_start = 0;
     let mut best_len = line.len();
-    for i in 0..=line_chars.len().saturating_sub(query_chars) {
-        let start = line_chars[i];
-        let end = if i + query_chars < line_chars.len() {
-            line_chars[i + query_chars]
-        } else {
-            line.len()
-        };
+    for ((start, _), end) in line.char_indices().zip(ends.chain([line.len()])) {
         let window = &line[start..end];
         let score = similarity_score(query, window);
         if score > best_score {
@@ -1337,7 +1339,7 @@ fn execute_scan_plan(
     execution: &ScanExecution<'_>,
     max_matches: u32,
 ) -> BufferScanResult {
-    let buffer = &plan.buffer;
+    let buffer = plan.buffer;
     let ctx = MatchContext {
         buffer: &buffer.name,
         text: &buffer.text,
@@ -1421,7 +1423,7 @@ fn search_texts(
         None
     };
 
-    let mut scan_plans: Vec<BufferScanPlan> = Vec::new();
+    let mut scan_plans = Vec::with_capacity(buffers.len());
     let mut bytes_scanned_total: u64 = 0;
 
     if let Some(ref resume) = resume_from_offset {
@@ -1503,7 +1505,7 @@ fn search_texts(
                 context_end: scan_start,
             };
             scan_plans.push(BufferScanPlan {
-                buffer: buffer.clone(),
+                buffer,
                 range,
                 scan_end: buffer_len,
                 truncated_by_scan: false,
@@ -1539,7 +1541,7 @@ fn search_texts(
             let bytes_scanned = buffer_len as u64;
             bytes_scanned_total = bytes_scanned_total.saturating_add(bytes_scanned);
             scan_plans.push(BufferScanPlan {
-                buffer: buffer.clone(),
+                buffer,
                 range,
                 scan_end: buffer_len,
                 truncated_by_scan: false,
@@ -1586,7 +1588,7 @@ fn search_texts(
         let bytes_scanned = (scan_limit_end - scan_start) as u64;
         bytes_scanned_total = bytes_scanned_total.saturating_add(bytes_scanned);
         scan_plans.push(BufferScanPlan {
-            buffer: buffer.clone(),
+            buffer,
             range,
             scan_end: absolute_scan_end,
             truncated_by_scan,
@@ -1652,7 +1654,7 @@ fn search_texts(
     let mut output_matches: Vec<BufferSearchMatch> = Vec::new();
     let mut truncated_buffers: Vec<String> = Vec::new();
     let mut resume_from_offset: BTreeMap<String, u64> = BTreeMap::new();
-    let mut remaining = max_matches as i64;
+    let mut remaining = max_matches as usize;
     let mut similarity_sum: f32 = 0.0;
     let mut similarity_max: f32 = 0.0;
     let mut similarity_count: u32 = 0;
@@ -1662,38 +1664,24 @@ fn search_texts(
     for result in scan_results {
         fuzzy_skipped_lines = fuzzy_skipped_lines.saturating_add(result.fuzzy_skipped_lines);
         fuzzy_skipped_bytes = fuzzy_skipped_bytes.saturating_add(result.fuzzy_skipped_bytes);
-        let mut added_in_buffer: usize = 0;
         let mut cursor = result.full_len as u64;
-        let mut unfinished = false;
         let mut emitted_match_end: Option<u64> = None;
-        if remaining > 0 {
-            for m in &result.matches {
-                if remaining == 0 {
-                    break;
-                }
-                output_matches.push(m.clone());
-                emitted_match_end = Some(m.offset_bytes.saturating_add(u64::from(m.match_len)));
-                added_in_buffer += 1;
-                remaining -= 1;
-                if include_similarity {
-                    if let Some(score) = m.similarity {
-                        similarity_sum += score;
-                        similarity_max = similarity_max.max(score);
-                        similarity_count += 1;
-                    }
-                }
+        let mut hits = result.matches.into_iter();
+        for m in hits.by_ref().take(remaining) {
+            emitted_match_end = Some(m.offset_bytes.saturating_add(u64::from(m.match_len)));
+            remaining -= 1;
+            if let Some(score) = m.similarity {
+                similarity_sum += score;
+                similarity_max = similarity_max.max(score);
+                similarity_count += 1;
             }
-            if remaining == 0 && result.matches.len() > added_in_buffer {
-                let next_match = &result.matches[added_in_buffer];
-                cursor = next_match.offset_bytes;
-                unfinished = true;
-            }
-        } else if let Some(first) = result.matches.first() {
-            cursor = first.offset_bytes;
-            unfinished = true;
+            output_matches.push(m);
         }
-
-        if !unfinished && result.truncated_by_scan {
+        let mut unfinished = false;
+        if let Some(next) = hits.next() {
+            cursor = next.offset_bytes;
+            unfinished = true;
+        } else if result.truncated_by_scan {
             // `str::match_indices` is non-overlapping. When a literal match
             // crosses the logical page boundary, resuming inside that match
             // could emit a self-overlapping hit that a full scan would skip.
@@ -1757,7 +1745,7 @@ pub fn search_text(
     search_texts(
         vec![BufferText {
             name: buffer_name.to_string(),
-            text: text.to_string(),
+            text: Cow::Borrowed(text),
             base_offset: 0,
             full_len: text.len(),
         }],
@@ -1897,39 +1885,24 @@ fn subsearch_text_view(
         similarity_threshold,
         max_matches,
     );
-    let all_matches = collection.matches;
-
-    let mut output_matches: Vec<BufferSearchMatch> = Vec::new();
+    let mut output_matches = collection.matches;
     let mut truncated_buffers: Vec<String> = Vec::new();
     let mut resume_from_offset: BTreeMap<String, u64> = BTreeMap::new();
-    let mut remaining = max_matches as i64;
     let mut similarity_sum: f32 = 0.0;
     let mut similarity_max: f32 = 0.0;
     let mut similarity_count: u32 = 0;
     let fuzzy_skipped_lines = collection.fuzzy_skipped_lines;
     let fuzzy_skipped_bytes = collection.fuzzy_skipped_bytes;
 
-    let mut added = 0usize;
-    for m in &all_matches {
-        if remaining == 0 {
-            break;
-        }
-        output_matches.push(m.clone());
-        added += 1;
-        remaining -= 1;
-        if include_similarity {
-            if let Some(score) = m.similarity {
-                similarity_sum += score;
-                similarity_max = similarity_max.max(score);
-                similarity_count += 1;
-            }
-        }
-    }
-
-    if remaining == 0 && all_matches.len() > added {
-        let next_match = &all_matches[added];
+    if let Some(next_match) = output_matches.get(max_matches as usize) {
         resume_from_offset.insert(buffer.name.clone(), next_match.offset_bytes);
         truncated_buffers.push(buffer.name.clone());
+        output_matches.truncate(max_matches as usize);
+    }
+    for score in output_matches.iter().filter_map(|m| m.similarity) {
+        similarity_sum += score;
+        similarity_max = similarity_max.max(score);
+        similarity_count += 1;
     }
 
     let total_matches = output_matches.len() as u32;
@@ -1984,7 +1957,7 @@ pub fn subsearch_text(
 ) -> Result<BufferSearchOutput> {
     let view = BufferText {
         name: buffer.to_string(),
-        text: text.to_string(),
+        text: Cow::Borrowed(text),
         base_offset: 0,
         full_len: text.len(),
     };
@@ -1998,7 +1971,7 @@ async fn load_buffer_window(
     streaming_threshold_bytes: u64,
     size_hint: Option<u64>,
     socket: Option<&str>,
-) -> Result<BufferText> {
+) -> Result<BufferText<'static>> {
     let use_streaming = size_hint.unwrap_or(0) > streaming_threshold_bytes;
     if use_streaming {
         let temp = tempfile::NamedTempFile::new().map_err(|e| Error::Tmux {
@@ -2024,7 +1997,7 @@ async fn load_buffer_window(
         let (text, base_offset) = decode_window(buffer, &bytes, window_start as usize)?;
         Ok(BufferText {
             name: buffer.to_string(),
-            text,
+            text: Cow::Owned(text),
             base_offset,
             full_len,
         })
@@ -2045,7 +2018,7 @@ async fn load_buffer_window(
         let (text, base_offset) = decode_window(buffer, window_bytes, start)?;
         Ok(BufferText {
             name: buffer.to_string(),
-            text,
+            text: Cow::Owned(text),
             base_offset,
             full_len,
         })
@@ -2128,7 +2101,7 @@ pub async fn search_buffers(
             if resume_offset == size {
                 buffer_texts.push(BufferText {
                     name: buffer.clone(),
-                    text: String::new(),
+                    text: Cow::Borrowed(""),
                     base_offset: size as usize,
                     full_len: size as usize,
                 });
@@ -3966,19 +3939,19 @@ mod tests {
         let buffers = vec![
             BufferText {
                 name: "zeta".to_string(),
-                text: "hit-z".to_string(),
+                text: "hit-z".into(),
                 base_offset: 0,
                 full_len: 5,
             },
             BufferText {
                 name: "alpha".to_string(),
-                text: "xxhit-a".to_string(),
+                text: "xxhit-a".into(),
                 base_offset: 0,
                 full_len: 7,
             },
             BufferText {
                 name: "middle".to_string(),
-                text: "none".to_string(),
+                text: "none".into(),
                 base_offset: 0,
                 full_len: 4,
             },

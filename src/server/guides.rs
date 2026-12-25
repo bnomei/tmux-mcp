@@ -237,11 +237,20 @@ impl TmuxMcpServer {
                     return Ok(CompleteResult::default());
                 }
                 let mut ids = Vec::new();
+                let prefix = request.argument.value.as_str();
+                let context_pane = request
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.arguments.as_ref())
+                    .and_then(|args| args.get("paneId"));
                 for session in self.session_choices(socket).await? {
                     for window in tmux::list_windows(&session, socket)
                         .await
                         .map_err(|_| unavailable_session())?
                     {
+                        if !panes && !window.id.starts_with(prefix) {
+                            continue;
+                        }
                         if self
                             .enforce_session_for_window(&window.id, socket)
                             .await
@@ -254,7 +263,14 @@ impl TmuxMcpServer {
                                 .await
                                 .map_err(|_| unavailable_session())?
                             {
-                                if self.policy.check_pane(&pane.id).is_ok()
+                                // Only candidates that can affect this reply need a live lookup.
+                                let candidate = if name == "lines" {
+                                    ids.is_empty() && context_pane.is_none_or(|id| id == &pane.id)
+                                } else {
+                                    pane.id.starts_with(prefix)
+                                };
+                                if candidate
+                                    && self.policy.check_pane(&pane.id).is_ok()
                                     && self
                                         .enforce_session_for_pane(&pane.id, socket)
                                         .await
@@ -273,12 +289,7 @@ impl TmuxMcpServer {
                     }
                 }
                 if name == "lines" {
-                    let pane = request
-                        .context
-                        .as_ref()
-                        .and_then(|c| c.arguments.as_ref())
-                        .and_then(|args| args.get("paneId"));
-                    if ids.is_empty() || pane.is_some_and(|id| !ids.contains(id)) {
+                    if ids.is_empty() {
                         return Ok(CompleteResult::default());
                     }
                     vec!["20".into(), "50".into(), "100".into()]

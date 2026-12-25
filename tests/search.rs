@@ -742,11 +742,11 @@ fn test_subsearch_pages_preserve_regex_context_and_stop_at_the_anchor_window() {
 #[test]
 fn test_fuzzy_and_exact_pages_merge_in_order_and_count_late_skipped_lines() {
     let text = format!(
-        "helo\nhello hello\nhelo\nhella\nhello\n{}",
+        "helo\nhello hello\nhelo\nhella\nhello\n雪høllo\n{}",
         "-".repeat(4097)
     );
     let mut resume_from_offset = None;
-    for offset in [0, 5, 11, 17, 22, 28] {
+    for offset in [0, 5, 11, 17, 22, 28, 37] {
         let page = search_text(
             "log",
             &text,
@@ -763,7 +763,7 @@ fn test_fuzzy_and_exact_pages_merge_in_order_and_count_late_skipped_lines() {
         assert_eq!(page.matches.len(), 1);
         assert_eq!(page.matches[0].offset_bytes, offset);
         assert_eq!(page.fuzzy_skipped_lines, 1);
-        assert_eq!(page.truncated_buffers.is_empty(), offset == 28);
+        assert_eq!(page.truncated_buffers.is_empty(), offset == 37);
         resume_from_offset = Some(page.resume_from_offset);
     }
 }

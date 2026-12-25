@@ -302,14 +302,18 @@ impl TmuxMcpServer {
                     contents: vec![ResourceContents::text(format!("Access denied: {e}"), uri)],
                 });
             }
-            if let Err(e) = self
+            // Return the snapshot we authorized, not a second lookup after a possible move.
+            let authorized = match self
                 .enforce_session_for_pane(pane_id, socket.as_deref())
                 .await
             {
-                return Ok(read_resource_result! {
-                    contents: vec![ResourceContents::text(format!("Access denied: {e}"), uri)],
-                });
-            }
+                Ok(info) => info,
+                Err(e) => {
+                    return Ok(read_resource_result! {
+                        contents: vec![ResourceContents::text(format!("Access denied: {e}"), uri)],
+                    })
+                }
+            };
             match parts.as_slice() {
                 [pane_id] => match tmux::capture_pane(
                     pane_id,
@@ -329,17 +333,23 @@ impl TmuxMcpServer {
                         contents: vec![ResourceContents::text(format!("Error: {e}"), uri)],
                     }),
                 },
-                [pane_id, "info"] => match tmux::pane_info(pane_id, socket.as_deref()).await {
-                    Ok(info) => Ok(read_resource_result! {
-                        contents: vec![ResourceContents::text(
-                            serde_json::to_string_pretty(&info).unwrap_or_default(),
-                            uri,
-                        )],
-                    }),
-                    Err(e) => Ok(read_resource_result! {
-                        contents: vec![ResourceContents::text(format!("Error: {e}"), uri)],
-                    }),
-                },
+                [pane_id, "info"] => {
+                    let info = match authorized {
+                        Some(info) => Ok(info),
+                        None => tmux::pane_info(pane_id, socket.as_deref()).await,
+                    };
+                    match info {
+                        Ok(info) => Ok(read_resource_result! {
+                            contents: vec![ResourceContents::text(
+                                serde_json::to_string_pretty(&info).unwrap_or_default(),
+                                uri,
+                            )],
+                        }),
+                        Err(e) => Ok(read_resource_result! {
+                            contents: vec![ResourceContents::text(format!("Error: {e}"), uri)],
+                        }),
+                    }
+                }
                 [pane_id, "tail", lines] => {
                     let parsed = lines.parse::<u32>();
                     if let Ok(lines_val) = parsed {
@@ -417,14 +427,17 @@ impl TmuxMcpServer {
                         contents: vec![ResourceContents::text(format!("Access denied: {e}"), uri)],
                     });
                 }
-                if let Err(e) = self
+                let authorized = match self
                     .enforce_session_for_window(window_id, socket.as_deref())
                     .await
                 {
-                    return Ok(read_resource_result! {
-                        contents: vec![ResourceContents::text(format!("Access denied: {e}"), uri)],
-                    });
-                }
+                    Ok(info) => info,
+                    Err(e) => {
+                        return Ok(read_resource_result! {
+                            contents: vec![ResourceContents::text(format!("Access denied: {e}"), uri)],
+                        })
+                    }
+                };
                 if let Err(e) = self
                     .enforce_allowed_panes_for_window(window_id, socket.as_deref())
                     .await
@@ -433,7 +446,11 @@ impl TmuxMcpServer {
                         contents: vec![ResourceContents::text(format!("Access denied: {e}"), uri)],
                     });
                 }
-                match tmux::window_info(window_id, socket.as_deref()).await {
+                let info = match authorized {
+                    Some(info) => Ok(info),
+                    None => tmux::window_info(window_id, socket.as_deref()).await,
+                };
+                match info {
                     Ok(info) => Ok(read_resource_result! {
                         contents: vec![ResourceContents::text(
                             serde_json::to_string_pretty(&info).unwrap_or_default(),

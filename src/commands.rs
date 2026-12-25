@@ -288,19 +288,33 @@ struct Lane {
 struct Registry {
     records: HashMap<CommandId, Record>,
     lanes: HashMap<PaneKey, Lane>,
+    next_expiry: Option<Instant>,
     stopped: bool,
 }
 
 impl Registry {
     // r[impl tmux.command.retention]
     fn expire(&mut self, minutes: u64) {
+        let now = Instant::now();
+        if self.next_expiry.is_some_and(|deadline| now < deadline) {
+            return;
+        }
         let ttl = Duration::from_secs(minutes.clamp(5, 240) * 60);
+        // All clones share one TTL. Anything completing after this sweep
+        // expires no earlier than now + ttl, even if the registry is empty.
+        let mut next = now + ttl;
         self.records.retain(|_, r| {
-            !r.view
-                .execution
-                .completed_at
-                .is_some_and(|t| t.elapsed() >= ttl)
+            let Some(completed) = r.view.execution.completed_at else {
+                return true;
+            };
+            let expiry = completed + ttl;
+            if expiry <= now {
+                return false;
+            }
+            next = next.min(expiry);
+            true
         });
+        self.next_expiry = Some(next);
     }
 
     fn reserve(&mut self, cap: usize) -> Result<()> {

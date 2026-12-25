@@ -272,6 +272,19 @@ async fn handoff_rechecks_choices_and_never_reads_or_types_terminal_text() {
             .await;
         assert_eq!(completion["completion"]["values"], expected);
     }
+    for (pane, expected) in [("%1", json!(["50"])), ("%2", json!([]))] {
+        let completion = server
+            .result(
+                "completion/complete",
+                json!({
+                    "ref":{"type":"ref/resource","uri":"tmux://pane/{paneId}/tail/{lines}"},
+                    "argument":{"name":"lines","value":"5"},
+                    "context":{"arguments":{"paneId":pane}}
+                }),
+            )
+            .await;
+        assert_eq!(completion["completion"]["values"], expected);
+    }
     let mut request = json!({"name":"session-handoff","caps":{"elicitation":{"form":{}}}});
     let form = server.result("prompts/get", request.clone()).await;
     assert_eq!(form["resultType"], "input_required");

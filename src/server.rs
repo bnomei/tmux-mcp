@@ -388,32 +388,36 @@ impl TmuxMcpServer {
         &self,
         pane_id: &str,
         socket: Option<&str>,
-    ) -> Result<(), crate::errors::Error> {
+    ) -> Result<Option<crate::types::PaneInfo>, crate::errors::Error> {
         if !self.policy.has_session_allowlist() {
-            return Ok(());
+            return Ok(None);
         }
         let info = tmux::pane_info(pane_id, socket).await.map_err(|_| {
             crate::errors::Error::PolicyDenied {
                 message: format!("unable to resolve session for pane '{pane_id}'"),
             }
         })?;
-        self.enforce_session_target(&info.session_id, socket).await
+        self.enforce_session_target(&info.session_id, socket)
+            .await?;
+        Ok(Some(info))
     }
 
     async fn enforce_session_for_window(
         &self,
         window_id: &str,
         socket: Option<&str>,
-    ) -> Result<(), crate::errors::Error> {
+    ) -> Result<Option<crate::types::WindowInfo>, crate::errors::Error> {
         if !self.policy.has_session_allowlist() {
-            return Ok(());
+            return Ok(None);
         }
         let info = tmux::window_info(window_id, socket).await.map_err(|_| {
             crate::errors::Error::PolicyDenied {
                 message: format!("unable to resolve session for window '{window_id}'"),
             }
         })?;
-        self.enforce_session_target(&info.session_id, socket).await
+        self.enforce_session_target(&info.session_id, socket)
+            .await?;
+        Ok(Some(info))
     }
 
     async fn enforce_session_target(
