@@ -672,6 +672,65 @@ pub async fn list_panes(window_id: &str, socket: Option<&str>) -> Result<Vec<Pan
     Ok(parse_panes(output.trim(), window_id))
 }
 
+/// Preserve window order and batch pane discovery within the authorized session.
+pub(crate) async fn session_windows(
+    session: &str,
+    socket: Option<&str>,
+    include_panes: bool,
+) -> Result<Vec<crate::types::WindowTree>> {
+    let windows = list_windows(session, socket)
+        .await
+        .map_err(|e| Error::Tmux {
+            message: format!("Error listing tmux windows for session {session}: {e}"),
+        })?;
+    let mut panes_by_window = BTreeMap::<String, Vec<Pane>>::new();
+    if include_panes && !windows.is_empty() {
+        let target = format!("{session}:");
+        let format = "#{window_id}\t#{pane_id}\t#{?pane_active,1,0}\t#{pane_title}";
+        let output =
+            execute_tmux_with_socket(&["list-panes", "-s", "-t", &target, "-F", format], socket)
+                .await
+                .map_err(|e| Error::Tmux {
+                    message: format!("Error listing tmux panes for session {session}: {e}"),
+                })?;
+        for line in output.lines() {
+            // The title is untrusted and may itself contain tabs.
+            let mut fields = line.splitn(4, '\t');
+            let (Some(window), Some(id), Some(active @ ("0" | "1")), Some(title)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(Error::Tmux {
+                    message: "Invalid session pane inventory".into(),
+                });
+            };
+            panes_by_window
+                .entry(window.into())
+                .or_default()
+                .push(Pane {
+                    window_id: window.into(),
+                    id: id.into(),
+                    active: active == "1",
+                    title: title.into(),
+                });
+        }
+    }
+    windows
+        .into_iter()
+        .map(|window| {
+            let panes = if include_panes {
+                panes_by_window
+                    .remove(&window.id)
+                    .ok_or_else(|| Error::Tmux {
+                        message: "Window missing from tmux pane inventory".into(),
+                    })?
+            } else {
+                Vec::new()
+            };
+            Ok(crate::types::WindowTree { window, panes })
+        })
+        .collect()
+}
+
 /// Capture pane scrollback/history as text for tools and partial command output.
 pub async fn capture_pane(
     pane_id: &str,

@@ -3,10 +3,10 @@
 use super::*;
 
 #[derive(Clone, Debug)]
-pub(super) struct PaneKey {
+pub(crate) struct PaneKey {
     // Preserve the caller's authorized route, but aliases share the same lane.
-    pub socket: Option<String>,
-    pub pane: String,
+    pub(super) socket: Option<String>,
+    pub(super) pane: String,
     server_socket: String,
     server_pid: u32,
     server_started_at: u64,
@@ -14,6 +14,13 @@ pub(super) struct PaneKey {
 }
 
 impl PaneKey {
+    /// Per-process comparison token, never an authorization credential.
+    pub(crate) fn inspection_id(&self) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        static HASH: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+        format!("{:016x}", HASH.hash_one(self))
+    }
+
     fn identity(&self) -> (&str, u32, u64, &str, u32) {
         (
             &self.server_socket,
@@ -138,36 +145,27 @@ impl CommandTracker {
         Ok(())
     }
 
-    /// A per-process comparison token, never an authorization credential.
     pub(crate) async fn inspection_target(
         &self,
         pane: &str,
         socket: Option<&str>,
-    ) -> Result<String> {
-        use std::hash::{BuildHasher, RandomState};
-        static HASH: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    ) -> Result<PaneKey> {
+        let resolved = self.socket(socket);
+        let socket = resolved.as_deref();
         self.check_target("inspect-pane", pane, socket)?;
         let target = self
             .lookup(pane, socket)
             .await?
             .ok_or_else(|| invalid("pane gone"))?;
         self.check_sessions(&target.sessions)?;
-        Ok(format!("{:016x}", HASH.hash_one(&target.key)))
+        Ok(target.key)
     }
 
     /// Unconfirmed ownership can outlive the record that caused it.
-    pub(crate) async fn active_queue(
-        &self,
-        pane: &str,
-        socket: Option<&str>,
-    ) -> Result<(bool, Vec<CommandRecord>)> {
-        let resolved = self.socket(socket);
-        let socket = resolved.as_deref();
-        self.check_target("get-command-result", pane, socket)?;
-        let target = self.lookup(pane, socket).await?.ok_or_else(missing)?;
-        self.check_sessions(&target.sessions)?;
+    pub(crate) fn active_queue(&self, key: &PaneKey) -> Result<(bool, Vec<CommandRecord>)> {
+        self.check_target("get-command-result", &key.pane, key.socket.as_deref())?;
         let reg = self.lock();
-        let Some(lane) = reg.lanes.get(&target.key) else {
+        let Some(lane) = reg.lanes.get(key) else {
             return Ok((false, Vec::new()));
         };
         let active = match lane.owner {

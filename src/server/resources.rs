@@ -118,45 +118,19 @@ impl TmuxMcpServer {
                 }
                 let mut session_has_visible_window = false;
                 let mut visible_windows = Vec::new();
-                let windows = tmux::list_windows(&session.id, socket.as_deref())
+                let inspect_panes = can_discover_panes || self.policy.has_pane_allowlist();
+                let windows = tmux::session_windows(&session.id, socket.as_deref(), inspect_panes)
                     .await
-                    .map_err(|e| {
-                        McpError::internal_error(
-                            format!("Error listing tmux windows for session {}: {e}", session.id),
-                            None,
-                        )
-                    })?;
-                for window in windows {
-                    let inspect_panes = can_discover_panes || self.policy.has_pane_allowlist();
-                    let (window_has_allowed_panes, all_window_panes_allowed) = if inspect_panes {
-                        let panes = tmux::list_panes(&window.id, socket.as_deref())
-                            .await
-                            .map_err(|e| {
-                                McpError::internal_error(
-                                    format!(
-                                        "Error listing tmux panes for window {}: {e}",
-                                        window.id
-                                    ),
-                                    None,
-                                )
-                            })?;
-                        let all_allowed = panes
-                            .iter()
-                            .all(|pane| self.policy.check_pane(&pane.id).is_ok());
-                        if trees.is_some() && all_allowed && !panes.is_empty() {
-                            visible_windows.push(WindowTree {
-                                window: window.clone(),
-                                panes: panes.clone(),
-                            });
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                for WindowTree { window, panes } in windows {
+                    let mut all_allowed = true;
+                    for pane in &panes {
+                        if self.policy.check_pane(&pane.id).is_err() {
+                            all_allowed = false;
+                            continue;
                         }
-                        let mut any_allowed = false;
-                        for pane in panes {
-                            if self.policy.check_pane(&pane.id).is_err() {
-                                continue;
-                            }
-                            any_allowed = true;
-                            if can_publish_panes {
-                                resources.push(Annotated::new(
+                        if can_publish_panes {
+                            resources.push(Annotated::new(
                                     RawResource {
                                         uri: format!("tmux://pane/{}", pane.id),
                                         name: format!(
@@ -175,7 +149,7 @@ impl TmuxMcpServer {
                                     },
                                     None,
                                 ));
-                                resources.push(Annotated::new(
+                            resources.push(Annotated::new(
                                     RawResource {
                                         uri: format!("tmux://pane/{}/info", pane.id),
                                         name: format!(
@@ -194,21 +168,13 @@ impl TmuxMcpServer {
                                     },
                                     None,
                                 ));
-                            }
                         }
-                        (any_allowed, all_allowed)
-                    } else {
-                        // A tmux window always owns at least one pane. Without a pane
-                        // allowlist, no pane IDs need to be discovered to publish its
-                        // independently authorized window-info resource.
-                        (true, true)
-                    };
-
-                    if window_has_allowed_panes && all_window_panes_allowed {
-                        session_has_visible_window = true;
                     }
-
-                    if can_publish_windows && window_has_allowed_panes && all_window_panes_allowed {
+                    if !all_allowed {
+                        continue;
+                    }
+                    session_has_visible_window = true;
+                    if can_publish_windows {
                         resources.push(Annotated::new(
                             RawResource {
                                 uri: format!("tmux://window/{}/info", window.id),
@@ -225,6 +191,9 @@ impl TmuxMcpServer {
                             },
                             None,
                         ));
+                    }
+                    if trees.is_some() && inspect_panes {
+                        visible_windows.push(WindowTree { window, panes });
                     }
                 }
                 if can_publish_session_trees && session_has_visible_window {
@@ -504,9 +473,10 @@ impl TmuxMcpServer {
                             });
                         }
                         if let Some(session) = session {
-                            let mut windows_tree = Vec::new();
-                            let windows =
-                                match tmux::list_windows(&session.id, socket.as_deref()).await {
+                            let mut windows =
+                                match tmux::session_windows(&session.id, socket.as_deref(), true)
+                                    .await
+                                {
                                     Ok(windows) => windows,
                                     Err(e) => {
                                         return Ok(read_resource_result! {
@@ -517,31 +487,14 @@ impl TmuxMcpServer {
                                         });
                                     }
                                 };
-                            for window in windows {
-                                let panes =
-                                    match tmux::list_panes(&window.id, socket.as_deref()).await {
-                                        Ok(panes) => panes,
-                                        Err(e) => {
-                                            return Ok(read_resource_result! {
-                                                contents: vec![ResourceContents::text(
-                                                    format!("Error: {e}"),
-                                                    uri,
-                                                )],
-                                            });
-                                        }
-                                    };
-                                if panes.is_empty()
-                                    || panes
-                                        .iter()
-                                        .any(|pane| self.policy.check_pane(&pane.id).is_err())
-                                {
-                                    continue;
-                                }
-                                windows_tree.push(crate::types::WindowTree { window, panes });
-                            }
+                            windows.retain(|w| {
+                                w.panes
+                                    .iter()
+                                    .all(|pane| self.policy.check_pane(&pane.id).is_ok())
+                            });
                             let tree = crate::types::SessionTree {
                                 session: session.clone(),
-                                windows: windows_tree,
+                                windows,
                             };
                             Ok(read_resource_result! {
                                 contents: vec![ResourceContents::text(

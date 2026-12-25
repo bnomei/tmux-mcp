@@ -235,10 +235,21 @@ fn test_tree_subscription_filters_and_delivers_updates() {
     let tmux = Tmux::new();
     tmux.run(&["new-session", "-d", "-s", "other"]);
     tmux.run(&["new-session", "-d", "-s", "hidden"]);
+    tmux.run(&["new-window", "-d", "-t", "wire:", "-n", "second"]);
     let mut server = tmux.server("allowed_sessions=['wire', '$1']");
     let tree = "tmux://session/$0/tree";
     let other = "tmux://session/$1/tree";
+    let read = server.result("resources/read", json!({"uri":tree}), false);
+    let snapshot: Value =
+        serde_json::from_str(read["contents"][0]["text"].as_str().unwrap()).unwrap();
+    let windows = snapshot["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2);
+    for (window, pane) in windows.iter().zip(["%0", "%3"]) {
+        assert_eq!(window["panes"].as_array().unwrap().len(), 1);
+        assert_eq!(window["panes"][0]["id"], pane);
+    }
     server.send("subscriptions/listen", json!({"notifications":{"resourcesListChanged":true,"resourceSubscriptions":[tree,other,"tmux://session/$2/tree","tmux://pane/%0"]}}), false);
+    let subscription_id = server.id;
     let ack = server.receive();
     assert_eq!(
         ack["method"], "notifications/subscriptions/acknowledged",
@@ -266,9 +277,9 @@ fn test_tree_subscription_filters_and_delivers_updates() {
     assert_eq!(messages[0]["params"]["uri"], tree);
     assert_eq!(
         messages[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
-        1
+        subscription_id
     );
-    assert_eq!(messages[1]["id"], 2);
+    assert_eq!(messages[1]["id"], server.id);
     assert_eq!(messages[1]["result"]["isError"], false);
 
     tmux.run(&["rename-session", "-t", "wire", "outside"]);

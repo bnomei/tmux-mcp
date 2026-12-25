@@ -53,6 +53,11 @@ case "$cmd" in
     ;;
   list-panes)
     case "$*" in
+      -s\ *)
+        printf '%b\n' "${TMUX_STUB_LIST_WINDOWS:-@1\tfirst\t1\n@2\tsecond\t0}" | while read -r window rest; do
+          printf '%b\n' "${TMUX_STUB_LIST_PANES:-%1\tpane-one\t1\n%2\tpane-two\t0}" | awk -F '\t' -v w="$window" '{print w "\t" $1 "\t" $3 "\t" $2}'
+        done
+        exit 0 ;;
       *'#{start_time}'*)
         rows="${TMUX_STUB_TRACKER_PANES:-1000\t123456\t1234\t%1\t0\t0\t%1\tbash\talpha\t@1}"
         if [ -n "${TMUX_STUB_INVENTORY_COUNT:-}" ]; then

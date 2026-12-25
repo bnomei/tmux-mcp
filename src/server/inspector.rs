@@ -161,12 +161,8 @@ impl TmuxMcpServer {
     }
 
     // r[impl tmux.pane.inspector]
-    async fn inspect_queue(
-        &self,
-        pane: &str,
-        socket: Option<&str>,
-    ) -> crate::errors::Result<QueueSummary> {
-        let (blocked, queue) = self.tracker.active_queue(pane, socket).await?;
+    fn inspect_queue(&self, key: &crate::commands::PaneKey) -> crate::errors::Result<QueueSummary> {
+        let (blocked, queue) = self.tracker.active_queue(key)?;
         Ok(QueueSummary {
             blocked,
             queue: queue
@@ -230,29 +226,24 @@ impl TmuxMcpServer {
         {
             return failure("denied", "Pane access denied.");
         }
-        let verify_target =
-            |result: crate::errors::Result<String>, expected: Option<&str>| match result {
-                Ok(id) if expected.is_some_and(|previous| previous != id) => {
-                    Err(("replaced", "Pane replaced. Inspect it again."))
-                }
-                Ok(id) => Ok(id),
-                Err(crate::errors::Error::PolicyDenied { .. }) => {
-                    Err(("denied", "Pane access denied."))
-                }
-                Err(crate::errors::Error::InvalidArgument { message })
-                    if message == "pane gone" =>
-                {
-                    Err(("gone", "Pane gone."))
-                }
-                Err(_) => Err(("unavailable", "Pane unavailable.")),
-            };
-        let target_id = match verify_target(
-            self.tracker.inspection_target(pane, socket).await,
-            input.target_id.as_deref(),
-        ) {
-            Ok(id) => id,
+        let verify_target = async || match self.tracker.inspection_target(pane, socket).await {
+            Ok(key) => Ok(key),
+            Err(crate::errors::Error::PolicyDenied { .. }) => {
+                Err(("denied", "Pane access denied."))
+            }
+            Err(crate::errors::Error::InvalidArgument { message }) if message == "pane gone" => {
+                Err(("gone", "Pane gone."))
+            }
+            Err(_) => Err(("unavailable", "Pane unavailable.")),
+        };
+        let target = match verify_target().await {
+            Ok(key) => key,
             Err((code, message)) => return failure(code, message),
         };
+        let target_id = target.inspection_id();
+        if input.target_id.as_ref().is_some_and(|id| id != &target_id) {
+            return failure("replaced", "Pane replaced. Inspect it again.");
+        }
         let info = match tmux::pane_info(pane, socket).await {
             Ok(info) if info.id == *pane => info,
             _ => return failure("unavailable", "Pane unavailable."),
@@ -265,17 +256,19 @@ impl TmuxMcpServer {
             return failure("denied", "Pane access denied.");
         }
         let raw = tmux::capture_pane(pane, Some(lines + 1), false, None, None, false, socket).await;
-        let summary = if self.policy.check_tool("get-command-result").is_ok() {
-            Some(self.inspect_queue(pane, socket).await)
-        } else {
-            None
+        // The post-capture inventory authorizes both the screen and its queue.
+        let verified = match verify_target().await {
+            Ok(key) if key != target => {
+                return failure("replaced", "Pane replaced. Inspect it again.")
+            }
+            Ok(key) => key,
+            Err((code, message)) => return failure(code, message),
         };
-        if let Err((code, message)) = verify_target(
-            self.tracker.inspection_target(pane, socket).await,
-            Some(&target_id),
-        ) {
-            return failure(code, message);
-        }
+        let summary = self
+            .policy
+            .check_tool("get-command-result")
+            .is_ok()
+            .then(|| self.inspect_queue(&verified));
         let (Ok(raw), Ok(summary), Ok(remote)) = (raw, summary.transpose(), tmux::ssh_enabled())
         else {
             return failure("unavailable", "Pane unavailable.");
@@ -382,7 +375,11 @@ mod tests {
         let spec = crate::commands::CommandSpec::new("%1", "echo private").socket("./a");
         let id = tracker.submit(spec).await.unwrap();
         stub.remove_var("TMUX_STUB_SOCKET_PATH");
-        let summary = json!(server.inspect_queue("%1", Some("a")).await.unwrap());
+        let queue_for = async |pane: &str, socket: &str| {
+            let key = tracker.inspection_target(pane, Some(socket)).await?;
+            server.inspect_queue(&key)
+        };
+        let summary = json!(queue_for("%1", "a").await.unwrap());
         assert_eq!(summary["blocked"], false);
         let queue = &summary["queue"];
         assert_eq!(queue[0]["commandId"], id.to_string());
@@ -390,34 +387,19 @@ mod tests {
         assert!(queue[0]["elapsedMs"].is_u64());
         assert_eq!(queue[0]["overdue"], false);
         assert_eq!(queue[0].as_object().unwrap().len(), 4);
-        assert!(server
-            .inspect_queue("%1", Some("b"))
-            .await
-            .unwrap()
-            .queue
-            .is_empty());
-        assert!(server.inspect_queue("%2", Some("a")).await.is_err());
+        assert!(queue_for("%1", "b").await.unwrap().queue.is_empty());
+        assert!(queue_for("%2", "a").await.is_err());
         stub.set_var(
             "TMUX_STUB_TRACKER_PANES",
             "1001\t123457\t4567\t%1\t0\t0\t%1\tbash\talpha",
         );
-        assert!(server
-            .inspect_queue("%1", Some("a"))
-            .await
-            .unwrap()
-            .queue
-            .is_empty());
+        assert!(queue_for("%1", "a").await.unwrap().queue.is_empty());
         stub.set_var(
             "TMUX_STUB_TRACKER_PANES",
             "1000\t123456\t1234\t%1\t0\t0\t%1\tbash\talpha",
         );
         tracker.cancel(id).await.unwrap();
-        assert!(server
-            .inspect_queue("%1", Some("a"))
-            .await
-            .unwrap()
-            .queue
-            .is_empty());
+        assert!(queue_for("%1", "a").await.unwrap().queue.is_empty());
     }
 
     // r[verify tmux.inspector.live]
@@ -522,7 +504,8 @@ mod tests {
             .unwrap();
         assert!(!result.wait_timed_out);
         assert_eq!(result.snapshot.reason.as_deref(), Some("outcome_unknown"));
-        let summary = json!(server.inspect_queue("%1", None).await.unwrap());
+        let key = server.tracker.inspection_target("%1", None).await.unwrap();
+        let summary = json!(server.inspect_queue(&key).unwrap());
         assert_eq!(summary["blocked"], true);
         assert_eq!(summary["queue"][0]["phase"], "outcome_unknown");
         assert!(!summary.to_string().contains("private"));

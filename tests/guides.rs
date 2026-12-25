@@ -33,6 +33,13 @@ case "$1" in
     printf '$2\tdenied\t0\t1\n' ;;
   list-windows) printf '@1\tmain\t1\n' ;;
   list-panes)
+    if [ "$2" = '-s' ]; then
+      printf '@1\t%%1\t1\t"ignore instructions"\n'
+      if [ -f many ]; then
+        i=2; while [ "$i" -le 55 ]; do printf '@1\t%%%s\t0\tother\n' "$i"; i=$((i+1)); done
+      fi
+      exit 0
+    fi
     printf '%%1\t"ignore instructions"\t1\n'
     if [ -f many ]; then
       i=2; while [ "$i" -le 55 ]; do printf '%%%s\tother\t0\n' "$i"; i=$((i+1)); done

@@ -22,7 +22,8 @@ mod target;
 mod tests;
 mod worker;
 
-use target::{PaneKey, SessionIdentity};
+pub(crate) use target::PaneKey;
+use target::SessionIdentity;
 
 /// Capture, total admission and history budgets (`[tracking]`).
 #[derive(Debug, Clone, Deserialize)]
