@@ -182,9 +182,17 @@ async fn test_full_lifecycle() {
     assert_eq!(panes.len(), 1);
     let pane_id = &panes[0].id;
 
-    let new_pane = tmux::split_pane(pane_id, Some("horizontal"), Some(50), socket_opt)
+    let width = tmux::pane_info(pane_id, socket_opt).await.unwrap().width;
+    let new_pane = tmux::split_pane(pane_id, Some("horizontal"), Some(25), socket_opt)
         .await
         .expect("split pane");
+    assert_eq!(
+        tmux::pane_info(&new_pane.id, socket_opt)
+            .await
+            .unwrap()
+            .width,
+        width / 4
+    );
 
     let panes = tmux::list_panes(&window.id, socket_opt)
         .await

@@ -2231,7 +2231,7 @@ pub async fn create_window(session_id: &str, name: &str, socket: Option<&str>) -
 
 /// Split a pane horizontally or vertically.
 ///
-/// Percent sizes use tmux 3.x `-l N%` (not legacy `-p N`, which 3.4 rejects).
+/// Percent sizes use `-l N%` on tmux 3.1+ and `-p N` on 3.0.
 /// When `-P` format is empty, the new pane is recovered by window-state diff.
 pub async fn split_pane(
     pane_id: &str,
@@ -2254,16 +2254,20 @@ pub async fn split_pane(
     let format = "#{pane_id}\t#{pane_title}\t#{?pane_active,1,0}\t#{window_id}";
     let mut args = vec!["split-window", "-P", "-F", format, dir_flag, "-t", pane_id];
 
-    let size_str;
-    if let Some(s) = size {
-        if s > 0 && s < 100 {
-            size_str = format!("{s}%");
-            args.push("-l");
-            args.push(&size_str);
+    let output = if let Some(s) = size.filter(|s| (1..100).contains(s)) {
+        let percent = format!("{s}%");
+        args.extend(["-l", &percent]);
+        match execute_tmux_with_socket(&args, socket).await {
+            Err(Error::Tmux { message }) if message == "create pane failed: -l invalid" => {
+                args.truncate(args.len() - 2);
+                args.extend(["-p", percent.trim_end_matches('%')]);
+                execute_tmux_with_socket(&args, socket).await?
+            }
+            result => result?,
         }
-    }
-
-    let output = execute_tmux_with_socket(&args, socket).await?;
+    } else {
+        execute_tmux_with_socket(&args, socket).await?
+    };
 
     if let Some(pane) = parse_created_pane_line(output.trim(), &source_pane.window_id) {
         return Ok(pane);
