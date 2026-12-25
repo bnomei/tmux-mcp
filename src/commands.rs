@@ -1,5 +1,6 @@
-//! In-memory FIFO command tracking. Only the shell side channel proves exit.
-//! Dropping a submitter or waiter never cancels an admitted command.
+//! Tracked commands run in FIFO order per tmux pane. Ordinary tool reads and
+//! Native Tasks share one in-memory record. Only the shell side channel proves
+//! exit; pane text supplies optional output. Dropping a waiter never cancels work.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,7 +34,8 @@ pub struct TrackingConfig {
     pub capture_initial_lines: u32,
     /// Largest scrollback window to inspect, capped at 16,000 lines.
     pub capture_max_lines: u32,
-    /// Lifetime of completed records. Submission requires at least five minutes.
+    /// Keep terminal records for 5–240 minutes. Smaller values prevent admission;
+    /// capacity pressure can evict the oldest result after five minutes.
     pub completed_retention_minutes: u64,
     /// Maximum number of active and retained records combined, capped at 1,000.
     pub max_entries: u32,
@@ -53,7 +55,8 @@ impl Default for TrackingConfig {
     }
 }
 
-/// An opaque, process-local command handle.
+/// Identifies one submission within its tracker and clones. Parsing a UUID
+/// neither checks retention nor grants permission to read the result.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct CommandId(Uuid);
 
@@ -72,7 +75,8 @@ impl std::str::FromStr for CommandId {
     }
 }
 
-/// A tracked, single-line command. Interactive input is a separate operation.
+/// A single line to run in the pane's existing shell, where changes such as
+/// `cd` can persist. Use interactive input separately for keystrokes.
 pub struct CommandSpec {
     pane: String,
     command: String,
@@ -95,7 +99,8 @@ impl CommandSpec {
         self.socket = Some(socket.into());
         self
     }
-    /// Pause after each typed character. Leave unset for a single literal send.
+    /// Pause after each character of the wrapped line. Zero or unset allows
+    /// the tmux adapter to send text in chunks.
     pub fn delay_ms(mut self, delay_ms: u64) -> Self {
         self.delay_ms = Some(delay_ms);
         self
@@ -107,18 +112,26 @@ impl CommandSpec {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CommandSnapshot {
+    /// Reuse this handle for subsequent reads, waits and cancellation requests.
     pub command_id: CommandId,
+    /// Pane number at submission, not a stable identity across server restarts.
     pub pane_id: String,
+    /// `Running` includes launch and output collection as well as execution.
     pub status: CommandStatus,
+    /// Time since admission, including the queue and capture, frozen at completion.
     pub elapsed_ms: u64,
     /// Current dispatch or collection step, when applicable.
     pub phase: Option<&'static str>,
     /// The execution deadline passed without exit proof. Do not resubmit.
     pub overdue: bool,
+    /// Shell status, including nonzero exits. A queued withdrawal has no exit code.
     pub exit_code: Option<i32>,
-    /// A tracking error distinguishes `not_sent` from `outcome_unknown`.
+    /// Interrupt or cancellation detail. For tracking errors, `not_sent` rules
+    /// out dispatch; `outcome_unknown` means replay could duplicate work.
     pub reason: Option<String>,
+    /// Best-effort pane text, not separate stdout and stderr streams.
     pub output: Option<String>,
+    /// True when only a suffix was retained or no capture is available.
     pub output_truncated: bool,
 }
 
@@ -126,6 +139,7 @@ pub struct CommandSnapshot {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WaitOutcome {
+    /// Last observation for this wait. It can still be nonterminal after a timeout.
     pub snapshot: CommandSnapshot,
     /// A positive budget expired while the command was still unfinished.
     pub wait_timed_out: bool,
@@ -359,12 +373,15 @@ impl std::fmt::Debug for CommandTracker {
 }
 
 impl CommandTracker {
-    /// Use [`ShellType::Unknown`] to detect Bash, Zsh or Fish at dispatch.
+    /// Use default tracking limits and [`ShellType::Unknown`] for automatic
+    /// dialect detection, or require a specific dialect at dispatch.
     pub fn new(shell: ShellType) -> Self {
         Self::with_tracking(shell, TrackingConfig::default())
     }
 
     /// Start an independent registry with explicit capture and retention limits.
+    /// Keep the tmux transport fixed for its lifetime. An unidentified or
+    /// mismatched shell produces `not_sent` at dispatch, not a submission error.
     pub fn with_tracking(shell: ShellType, tracking: TrackingConfig) -> Self {
         Self {
             registry: Arc::default(),
@@ -391,7 +408,13 @@ impl CommandTracker {
             .or_else(|| self.socket.clone())
     }
 
-    /// Validate and reserve once. Dispatch belongs to the tracker before this returns.
+    /// Admit a new command to the pane's queue on the current Tokio runtime.
+    /// The ID confirms admission, not delivery. Use it for follow-ups: a second
+    /// submission always requests new work.
+    ///
+    /// Returns an error before admission if validation or target lookup fails,
+    /// the pane has an unconfirmed owner, capacity is exhausted, or the tracker
+    /// has shut down. Later failures appear in the command's snapshot.
     pub async fn submit(&self, spec: CommandSpec) -> Result<CommandId> {
         if self.lock().stopped {
             return Err(invalid("command tracker shut down"));
@@ -466,7 +489,8 @@ impl CommandTracker {
         Ok(id)
     }
 
-    /// Read immediately. Unknown and expired handles return an error.
+    /// Read the retained record without contacting tmux. Unknown and expired
+    /// handles return an error, even if the pane still exists.
     pub async fn snapshot(&self, id: CommandId) -> Result<CommandSnapshot> {
         Ok(self
             .record(&id.to_string(), false)
@@ -475,8 +499,9 @@ impl CommandTracker {
             .snapshot(id))
     }
 
-    /// Wait for completion up to `budget`. Zero polls once. Dropping the wait
-    /// or reaching the deadline leaves the underlying command alone.
+    /// Wait for a terminal snapshot, including any output collection. Zero polls
+    /// once. A positive budget expiring returns the current snapshot, not an
+    /// error or an interrupt. Unknown and expired handles return an error.
     pub async fn wait(&self, id: CommandId, budget: Duration) -> Result<WaitOutcome> {
         let (record, wait_timed_out) = self.observe(id, budget).await.ok_or_else(missing)?;
         Ok(WaitOutcome {
@@ -485,8 +510,13 @@ impl CommandTracker {
         })
     }
 
-    /// Withdraw queued work or request a guarded interrupt. The returned snapshot
-    /// can still be running; use [`Self::wait`] to observe the final outcome.
+    /// Withdraw queued work or request at most one Ctrl-C for a distinct
+    /// foreground job. Unknown or expired IDs, launch in progress and failed
+    /// safety checks return errors. Repeated requests never resend Ctrl-C.
+    ///
+    /// `interrupt_pending` does not confirm cancellation. Use [`Self::wait`]:
+    /// only exit 130 after an acknowledged interrupt counts as cancellation
+    /// once the command has launched.
     pub async fn cancel(&self, id: CommandId) -> Result<CommandSnapshot> {
         self.cancel_command(&id.to_string())
             .await?
@@ -507,6 +537,8 @@ impl CommandTracker {
 
     async fn observe(&self, id: CommandId, budget: Duration) -> Option<(CommandRecord, bool)> {
         let start = Instant::now();
+        // Subscribe first so a completion between reading state and awaiting
+        // the next change cannot go unnoticed.
         let mut changes = {
             let mut reg = self.lock();
             reg.expire(self.tracking.completed_retention_minutes);
@@ -584,7 +616,10 @@ impl CommandTracker {
         Ok(self.record(command_id, false).await.map(|r| r.execution))
     }
 
-    /// Stop admission, abort local watchers and leave user shells alone.
+    /// Permanently stop admission across all clones before dropping the runtime.
+    /// Abort local workers without interrupting user shells. Known exits still
+    /// collecting output are published without capture; other unfinished records
+    /// become tracking errors. Retained snapshots remain readable.
     pub async fn shutdown(&self) {
         let handles = {
             let mut reg = self.lock();

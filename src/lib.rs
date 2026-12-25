@@ -1,13 +1,47 @@
-//! Library surface for embedding the tmux MCP control plane.
+//! Run an MCP server or track commands in a tmux session you can attach to.
 //!
-//! Modules cover side-channel command tracking, security policy, the tmux process
-//! adapter, and shared DTO types. [`serve_stdio`] runs the policy-filtered MCP
-//! adapter without exposing SDK types to embedders.
+//! Use [`serve_stdio`] for a policy-filtered client connection. For trusted
+//! Rust callers, [`commands::CommandTracker`] queues work per pane and collects
+//! shell exit status independently of scrollback. Direct tracker calls and
+//! low-level [`tmux`] operations do not inherit an MCP client's permissions.
+//!
+//! # Embedding a read-only server
+//!
+//! This example restricts the tool surface without reading `TMUX_MCP_TOOLS`.
+//! Read access can still expose terminal output and paste buffers.
+//!
+//! ```no_run
+//! use tmux_mcp_rs::{commands::CommandTracker, security::{ConfigFile, SecurityPolicy},
+//!                   serve_stdio, tmux, types::ShellType};
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//! tmux::freeze_process_defaults()?;
+//! let config = ConfigFile::parse(r#"
+//!     [security.tools]
+//!     mode = "allow"
+//!     items = ["@read"]
+//! "#)?;
+//! let policy = SecurityPolicy::from_config(config.security)?;
+//! let tracker = CommandTracker::with_tracking(ShellType::Unknown, config.tracking);
+//! serve_stdio(tracker, policy, config.search, async {
+//!     let _ = tokio::signal::ctrl_c().await;
+//! }).await?;
+//! # Ok(())
+//! # }
+//! ```
 
 mod server;
 
-/// Serve a single client until EOF or shutdown. The caller owns signal handling.
-/// Use a dedicated tracker and keep its tmux target fixed for this server's lifetime.
+/// Serve one MCP client over stdin and stdout until EOF or `shutdown` resolves.
+///
+/// Reserve stdout for protocol messages and supply a fresh, dedicated tracker.
+/// Keep the socket and SSH defaults fixed for the connection. After the service
+/// stops, the server shuts down the tracker without terminating tmux shells.
+/// Resolve `shutdown` and await this function to allow that cleanup to run.
+///
+/// # Errors
+/// Returns an error if the MCP service fails to start or its task fails to join.
 pub async fn serve_stdio(
     tracker: commands::CommandTracker,
     policy: security::SecurityPolicy,

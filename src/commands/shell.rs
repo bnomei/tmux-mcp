@@ -1,8 +1,13 @@
+//! Wrap tracked commands for the live shell dialect. The tmux buffer carries
+//! the exit code; visible markers only delimit a best-effort scrollback capture.
+
 use super::*;
 
 const START: &str = "TMUX_MCP_START_";
 const DONE: &str = "TMUX_MCP_DONE_";
 
+/// Reject common ways to split the line or bypass the reporting epilogue.
+/// This lexical check is neither a shell parser nor a command sandbox.
 pub(super) fn validate(command: &str) -> Result<()> {
     if command.trim().is_empty() || command.chars().any(char::is_control) {
         return Err(invalid("tracked commands must be nonempty and cannot contain embedded newlines or control characters"));

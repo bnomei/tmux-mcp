@@ -1,9 +1,8 @@
-//! Security policy for the MCP tool surface, tmux targets, and shell commands.
+//! Compile MCP permissions and check operations against their live tmux targets.
 //!
-//! Loads `config.toml` / `TMUX_MCP_TOOLS` into a compiled `SecurityPolicy` that
-//! gates tools by capability flags and allow/deny groups, restricts sockets/
-//! sessions/panes, sandboxes buffer filesystem paths, and regex-filters shell
-//! statements after splitting on `;`/`|`/`&` and command substitutions.
+//! [`ConfigFile::parse`] reads startup settings. [`SecurityPolicy`] compiles
+//! tool groups and command patterns, but does no tmux discovery. The caller
+//! supplies current identities and checks each permission a workflow needs.
 
 use regex::Regex;
 use serde::Deserialize;
@@ -20,20 +19,21 @@ const DEFAULT_BUFFER_DIR_NAME: &str = "tmux-mcp-buffers";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolFilterMode {
-    /// Disable the listed tools/groups; every other compiled tool remains available.
+    /// Exclude listed tools and groups from those otherwise permitted.
     #[default]
     Deny,
-    /// Enable only the listed tools/groups.
+    /// Keep only listed tools and groups, subject to the capability flags.
     Allow,
 }
 
 /// Runtime tool-surface filtering configuration (`[security.tools]` / `TMUX_MCP_TOOLS`).
 ///
-/// `items` accept tool names or group labels from the internal tool manifest
-/// (for example `read`, `execute`, `interactive`).
+/// Use exact tool names such as `execute-command` or prefix a group with `@`,
+/// as in `@read` or `@raw-input`. Unknown names fail policy compilation.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ToolFilter {
+    /// An empty deny list leaves the tool surface unchanged; an empty allow list hides it.
     #[serde(default)]
     pub mode: ToolFilterMode,
     /// Tool names or group labels expanded against the tool manifest.
@@ -448,6 +448,7 @@ impl Default for SearchConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct CommandFilter {
+    /// With filtering off (the default), no pattern restricts execution.
     #[serde(default)]
     pub mode: CommandFilterMode,
     /// Rust regex patterns applied per split shell statement (not the raw line alone).
@@ -457,9 +458,10 @@ pub struct CommandFilter {
 
 /// `[security]` section of config.toml: capability flags, target allowlists, filters.
 ///
-/// When `enabled` is false, enforcement methods short-circuit to allow. Optional
-/// allowlists (`None`) mean unrestricted for that dimension; `Some(empty)` denies all.
-/// Capability flags and the tool filter both apply: a tool must pass both gates.
+/// With enforcement enabled, omitted socket, session and pane lists impose no
+/// restriction. An omitted buffer path list instead selects a temporary directory.
+/// An explicit empty list denies every target of that kind. A tool must pass
+/// both its capability flag and the tool filter.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
@@ -487,7 +489,7 @@ pub struct SecurityConfig {
     /// Gates focus/layout tools (`select-*`, `resize-pane`, `join-pane`, …).
     #[serde(default = "default_true")]
     pub allow_move: bool,
-    /// Gates `capture-pane` and all paste-buffer read/write/search tools.
+    /// Gates pane capture, inspection and buffer operations except `list-buffers`.
     #[serde(default = "default_true")]
     pub allow_capture: bool,
     /// Gates inventory tools (`list-*`, `find-session`, `socket-for-path`, …).
@@ -502,7 +504,8 @@ pub struct SecurityConfig {
     /// Exact pane id allowlist (`%N`); `None` unrestricted, `Some([])` denies all.
     #[serde(default)]
     pub allowed_panes: Option<Vec<String>>,
-    /// Absolute dirs for buffer save/load; unset uses the process temp sandbox.
+    /// Buffer file roots on the tmux host. Defaults to a subdirectory of the
+    /// local temporary directory or of `/tmp` for SSH.
     #[serde(default)]
     pub allowed_buffer_paths: Option<Vec<String>>,
     /// Regex allow/deny applied per split shell statement on `execute-command`.
@@ -565,7 +568,10 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
-    /// Parse one startup snapshot, reporting all retired settings together.
+    /// Parse TOML and validate tracking limits, reporting retired settings together.
+    ///
+    /// This does not load environment overrides or compile the policy. Use
+    /// [`SecurityPolicy::from_config_with_env`] for the CLI's tool selection.
     pub fn parse(contents: &str) -> Result<Self> {
         let table: toml::Table = toml::from_str(contents).map_err(|e| Error::Config {
             message: e.to_string(),
@@ -629,12 +635,22 @@ impl Default for SecurityPolicy {
 }
 
 impl SecurityPolicy {
-    /// Compile a policy from a deserialized `SecurityConfig` (no env overlay).
+    /// Compile tool groups and command patterns without consulting the environment.
+    ///
+    /// ```
+    /// use tmux_mcp_rs::security::{ConfigFile, SecurityPolicy};
+    /// let config = ConfigFile::parse("[security.tools]\nmode = 'allow'\nitems = ['@read']")?;
+    /// let policy = SecurityPolicy::from_config(config.security)?;
+    /// assert!(policy.check_tool("list-panes").is_ok());
+    /// assert!(policy.check_tool("execute-command").is_err());
+    /// # Ok::<(), tmux_mcp_rs::errors::Error>(())
+    /// ```
     pub fn from_config(config: SecurityConfig) -> Result<Self> {
         Self::compile(config)
     }
 
-    /// Compile a policy, letting `TMUX_MCP_TOOLS` override the tool filter when set.
+    /// Compile a policy, replacing only the tool filter when `TMUX_MCP_TOOLS`
+    /// is nonblank. A comma-separated list without a mode defaults to `deny:`.
     pub fn from_config_with_env(mut config: SecurityConfig) -> Result<Self> {
         if let Some(filter) = tool_filter_from_env()? {
             config.tools = filter;
@@ -647,7 +663,8 @@ impl SecurityPolicy {
         Self::from_config_with_env(SecurityConfig::default())
     }
 
-    /// Load `config.toml`, take the `[security]` section, and apply env overlays.
+    /// Read a TOML file and compile its security section with `TMUX_MCP_TOOLS`.
+    /// Use [`ConfigFile::parse`] instead when validating startup tracking limits.
     #[allow(dead_code)] // Library API; the binary already parsed the entire config.
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path).map_err(|e| Error::Config {
@@ -680,7 +697,8 @@ impl SecurityPolicy {
         })
     }
 
-    /// Validate whether a tool is allowed under the current policy.
+    /// Check a tool's capability flag and name filter. This neither checks
+    /// build features nor authorizes the tool's arguments or target.
     pub fn check_tool(&self, tool_name: &str) -> Result<()> {
         if !self.config.enabled {
             return Ok(());
@@ -772,14 +790,11 @@ impl SecurityPolicy {
         }
     }
 
-    /// Validate command text against allow/deny patterns.
+    /// Apply the configured regex policy to each recognized shell statement.
     ///
-    /// The executed command is interpolated unquoted into a shell line, so the
-    /// shell would run every statement separated by `;`, `|`, `&` (and inside
-    /// command substitutions `$(...)`/`` `...` ``). Validating the raw line as a
-    /// single regex match would let an allowed prefix smuggle extra statements
-    /// past the filter, so split the command into the statements the shell would
-    /// actually execute and check each one.
+    /// With filtering enabled, a pipeline or substitution must pass for every
+    /// component. Patterns match substrings unless anchored. This is a text
+    /// filter, not a shell interpreter or an execution sandbox.
     pub fn check_command(&self, command: &str) -> Result<()> {
         if !self.config.enabled {
             return Ok(());
@@ -804,7 +819,8 @@ impl SecurityPolicy {
         Ok(())
     }
 
-    /// Validate a socket path against the allowed sockets list.
+    /// Check the effective socket path by exact spelling. Resolve defaults first:
+    /// `None` cannot satisfy an enabled socket allowlist.
     pub fn check_socket(&self, socket: Option<&str>) -> Result<()> {
         if !self.config.enabled {
             return Ok(());
@@ -834,7 +850,8 @@ impl SecurityPolicy {
         self.check_session_identity(session, None)
     }
 
-    /// Validate a session id/name pair against the allowed sessions list.
+    /// Accept a matching ID or current name. Supply the name from a live lookup
+    /// when authorizing by name; this method never resolves or refreshes it.
     pub fn check_session_identity(
         &self,
         session_id: &str,
@@ -971,7 +988,9 @@ impl SecurityPolicy {
         }
     }
 
-    /// Validate a remotely canonicalized buffer path and return the path to pass to remote tmux.
+    /// Check an existing remote file against canonical roots on the same host.
+    /// The caller must resolve both the candidate and the roots over SSH;
+    /// this method only compares the supplied paths.
     pub fn resolve_remote_buffer_path(
         &self,
         path: &str,
@@ -1079,7 +1098,9 @@ impl SecurityPolicy {
         Ok((parent, filename))
     }
 
-    /// Finalize a remote buffer write path after the parent has been canonicalized over SSH.
+    /// Check a remote destination whose file may not exist yet. Use the basename
+    /// from [`Self::remote_buffer_destination_path_candidate`] unchanged and
+    /// canonicalize its parent and the allowed roots on the remote host.
     pub fn resolve_remote_buffer_destination_path(
         &self,
         path: &str,

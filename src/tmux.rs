@@ -1,9 +1,9 @@
-//! Local and SSH-wrapped tmux process adapter, output parsers, and buffer search.
+//! Control tmux locally or over SSH and search UTF-8 paste buffers.
 //!
-//! Owns socket/SSH resolution, bounded concurrency for tmux spawns, tabular
-//! list parsers, create/split/send operations, paste-buffer IO, and windowed
-//! buffer search used by MCP tools. Prefer isolated sockets via
-//! `TMUX_MCP_SOCKET` or per-call overrides when running multi-agent workloads.
+//! These trusted Rust helpers do not enforce MCP policy or reserve panes with
+//! the command tracker. Callers must authorize targets and paths, coordinate
+//! input, and treat terminal text and diagnostics as untrusted. A timeout or
+//! cancellation can stop the client without undoing a mutation on the server.
 
 #![allow(dead_code)]
 
@@ -66,36 +66,43 @@ struct BufferText {
     full_len: usize,
 }
 
-/// Budgets and scoring flags for multi-buffer paste-buffer search.
+/// Page limits and scoring for [`search_text`] and [`search_buffers`].
+///
+/// `max_matches` and `max_scan_bytes` must be positive. Scoring and fuzzy
+/// matching require the `rapidfuzz` feature.
 #[derive(Clone, Debug, Default)]
 pub struct SearchOptions {
-    /// Bytes of surrounding text kept with each match snippet.
+    /// Requested context on each side of a match in bytes (default 40).
     pub context_bytes: Option<u32>,
-    /// Hard stop on matches returned for the whole request.
+    /// Maximum hits returned across all buffers (default 50).
     pub max_matches: Option<u32>,
-    /// Per-buffer byte budget for literal match starts. Regex/fuzzy search
-    /// requires this budget to cover the full buffer so paging stays stateless.
+    /// Per-buffer budget for literal match starts (default 65,536 bytes).
+    /// Regex and fuzzy searches must fit the whole buffer in this budget.
     pub max_scan_bytes: Option<u64>,
-    /// Attach similarity scores when the fuzzy feature stack is enabled.
+    /// Score returned matches without necessarily adding fuzzy hits.
     pub include_similarity: bool,
-    /// Prefer fuzzy line scoring over exact mode when supported.
+    /// Supplement exact hits with the best qualifying window per line.
     pub fuzzy_match: bool,
-    /// Drop fuzzy hits below this score when similarity is requested.
+    /// Setting a threshold enables fuzzy matching. The default cutoff is 0.8.
     pub similarity_threshold: Option<f32>,
-    /// Per-buffer byte cursor to resume after a truncated scan.
+    /// Absolute UTF-8 byte offsets by buffer name. Omitted buffers restart at zero.
     pub resume_from_offset: Option<BTreeMap<String, u64>>,
 }
 
-/// Budgets for searching inside a window around a prior match anchor.
+/// Search a fixed anchor window with the scoring and hit limits of [`SearchOptions`].
 #[derive(Clone, Debug)]
 pub struct SubsearchOptions {
     /// Half-window of context around the anchor used as the scan range.
     pub context_bytes: u32,
+    /// Maximum hits on this page of the anchor window.
     pub max_matches: Option<u32>,
+    /// Include similarity scores even when only exact matches are requested.
     pub include_similarity: bool,
+    /// Include qualifying approximate hits within the anchor window.
     pub fuzzy_match: bool,
+    /// Minimum score for approximate hits. Setting it also enables fuzzy matching.
     pub similarity_threshold: Option<f32>,
-    /// Resume cursor within the anchor window for paged subsearch.
+    /// Absolute byte offset in the buffer, not relative to the anchor window.
     pub resume_from_offset: Option<u64>,
 }
 
@@ -148,7 +155,7 @@ struct ScanExecution<'a> {
     similarity_threshold: f32,
 }
 
-/// Return tmux's default Unix socket path for the current user.
+/// Derive the conventional socket path from the local environment without probing tmux.
 ///
 /// tmux uses `$TMUX_TMPDIR` when set, otherwise `/tmp`, with sockets stored
 /// under a `tmux-$UID` directory and the default socket named `default`.
@@ -160,6 +167,7 @@ pub fn default_socket_path() -> Option<String> {
         .ok()
         .filter(|path| !path.is_empty())
         .unwrap_or_else(|| "/tmp".to_string());
+    // SAFETY: getuid takes no arguments and has no caller preconditions.
     let uid = unsafe { libc::getuid() };
     Some(
         Path::new(&base)
@@ -170,6 +178,7 @@ pub fn default_socket_path() -> Option<String> {
     )
 }
 
+/// Return `None` because this platform has no Unix UID socket convention.
 #[cfg(not(unix))]
 pub fn default_socket_path() -> Option<String> {
     None
@@ -194,8 +203,9 @@ pub fn freeze_process_defaults() -> Result<()> {
     Ok(())
 }
 
-/// Resolve the effective tmux socket path from an override, environment variable,
-/// or tmux's default socket path.
+/// Prefer a nonempty override to the frozen default or, before freezing,
+/// `TMUX_MCP_SOCKET` and then [`default_socket_path`]. Over SSH the remote
+/// tmux interprets this path even when it was derived from the local UID.
 pub fn resolve_socket(socket: Option<&str>) -> Option<String> {
     if let Some(socket) = socket.filter(|socket| !socket.is_empty()) {
         return Some(socket.to_string());
@@ -217,7 +227,9 @@ fn get_socket_args(socket: Option<&str>) -> Vec<String> {
     }
 }
 
-/// Parse a `TMUX_MCP_SSH` value into SSH argv tokens.
+/// Split trusted `TMUX_MCP_SSH` options and destination using shell quoting.
+/// Blank input selects local execution. Malformed quoting is an error, but
+/// SSH options and destination order are not validated. Put the host last.
 pub fn parse_ssh_args(value: &str) -> Result<Option<Vec<String>>> {
     if value.trim().is_empty() {
         return Ok(None);
@@ -243,11 +255,12 @@ fn get_ssh_args() -> Result<Option<Vec<String>>> {
     }
 }
 
-/// True when `TMUX_MCP_SSH` is set to a non-empty connection string.
+/// Report whether the effective defaults select SSH without connecting.
 pub fn ssh_enabled() -> Result<bool> {
     Ok(get_ssh_args()?.is_some())
 }
 
+// SSH passes one command string to the remote shell, not an argv array.
 fn quote_remote_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
@@ -360,9 +373,10 @@ async fn execute_tmux_with_socket_to_file(
     }
 }
 
-/// Run a tmux (or SSH-wrapped tmux) argv list under the process semaphore and return stdout.
+/// Run trusted tmux arguments on the selected socket, locally or over SSH.
 ///
-/// Lossy UTF-8 decode; use the bytes helpers when binary buffer content matters.
+/// On success, decode stdout as lossy UTF-8, falling back to stderr when
+/// stdout is empty. A nonzero exit returns the trimmed stderr as a tmux error.
 pub async fn execute_tmux_with_socket(args: &[&str], socket: Option<&str>) -> Result<String> {
     let stdout = execute_tmux_with_socket_bytes(args, socket, None).await?;
     Ok(String::from_utf8_lossy(&stdout).to_string())
@@ -391,7 +405,8 @@ pub async fn canonicalize_remote_path(path: &str) -> Result<String> {
     }
 }
 
-/// Check whether a remote path is a symlink (`test -L`) over SSH.
+/// Run `test -L` over SSH. A false result does not establish that the path
+/// exists, and the check does not protect a subsequent open from replacement.
 pub async fn remote_path_is_symlink(path: &str) -> Result<bool> {
     remote_path_test("-L", path).await
 }
@@ -448,8 +463,8 @@ pub async fn is_tmux_running() -> Result<bool> {
 
 /// Parse `tmux -V` output like `tmux 3.4` or `tmux 3.6b` into `(major, minor)`.
 ///
-/// Letter/rc suffixes on the minor field are stripped (`6b` → `6`). Returns
-/// `None` when the version cannot be parsed.
+/// Requires the `tmux ` prefix and a numeric major version. Only leading
+/// digits count toward the minor version (`6b` → `6`), which defaults to zero.
 pub fn parse_tmux_version(output: &str) -> Option<(u32, u32)> {
     let version = output.trim().strip_prefix("tmux ")?.trim();
     let mut parts = version.split('.');
@@ -463,8 +478,8 @@ pub fn parse_tmux_version(output: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// Query the running tmux version via `tmux -V`, honoring the socket/SSH path so
-/// a remote tmux reports its own version. Returns None if it cannot be determined.
+/// Query the local or remote **client** binary with `tmux -V`, not the running
+/// server. Returns `None` on execution or parsing failure.
 pub async fn tmux_version() -> Option<(u32, u32)> {
     let output = execute_tmux(&["-V"]).await.ok()?;
     parse_tmux_version(&output)
@@ -731,7 +746,9 @@ pub(crate) async fn session_windows(
         .collect()
 }
 
-/// Capture pane scrollback/history as text for tools and partial command output.
+/// Capture untrusted screen and scrollback text, not a particular command's output.
+/// Either explicit bound overrides `lines`; otherwise capture up to `lines`
+/// history rows (default 200) plus the visible screen. `colors` retains escapes.
 pub async fn capture_pane(
     pane_id: &str,
     lines: Option<u32>,
@@ -822,7 +839,9 @@ pub async fn show_buffer_bytes(name: Option<&str>, socket: Option<&str>) -> Resu
     execute_tmux_with_socket_bytes(&args, socket, None).await
 }
 
-/// Stream paste-buffer contents to a local file (used for large search windows).
+/// Stream the entire paste buffer to a **local** file, even over SSH.
+/// The destination is created or truncated in place. Errors or cancellation
+/// can leave a partial file. Use [`save_buffer`] for a path on the tmux host.
 pub async fn show_buffer_to_file(
     name: Option<&str>,
     path: &Path,
@@ -837,7 +856,9 @@ pub async fn show_buffer_to_file(
     execute_tmux_with_socket_to_file(&args, socket, path).await
 }
 
-/// Read a paste-buffer byte window and decode lossily for tool previews.
+/// Fetch the whole buffer into memory, then decode a byte slice as lossy UTF-8.
+/// The limit (default 65,536 bytes) bounds the slice, not the transfer. Cutting
+/// through a multibyte character can introduce replacement characters.
 pub async fn show_buffer_slice(
     name: Option<&str>,
     offset_bytes: Option<u64>,
@@ -880,7 +901,8 @@ fn read_window_from_file(path: &Path, start: u64, len: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Write a paste buffer to a filesystem path (caller must pass a policy-resolved path).
+/// Write a paste buffer to a caller-authorized path on the tmux host, replacing
+/// existing file contents. Over SSH this does not download the buffer.
 pub async fn save_buffer(name: &str, path: &str, socket: Option<&str>) -> Result<()> {
     let name = metadata_arg(name, false);
     let path = metadata_arg(path, true);
@@ -888,9 +910,9 @@ pub async fn save_buffer(name: &str, path: &str, socket: Option<&str>) -> Result
     Ok(())
 }
 
-/// Replace a paste buffer from a filesystem path (caller must pass a policy-resolved path).
+/// Replace a paste buffer from a caller-authorized file on the tmux host.
+/// Reject empty files before loading because tmux would leave the buffer unchanged.
 pub async fn load_buffer(name: &str, path: &str, socket: Option<&str>) -> Result<()> {
-    // tmux reports success for zero bytes but leaves the old buffer untouched.
     let nonempty = if ssh_enabled()? {
         remote_path_test("-s", path).await?
     } else {
@@ -920,7 +942,8 @@ pub async fn delete_buffer(name: &str, socket: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Replace a paste buffer via `load-buffer` stdin (avoids argv size limits).
+/// Replace a paste buffer via stdin without putting its contents in argv.
+/// Empty input is rejected; use [`delete_buffer`] to remove the buffer.
 pub async fn set_buffer_bytes(name: &str, content: &[u8], socket: Option<&str>) -> Result<()> {
     if content.is_empty() {
         return Err(Error::InvalidArgument {
@@ -933,14 +956,16 @@ pub async fn set_buffer_bytes(name: &str, content: &[u8], socket: Option<&str>) 
     Ok(())
 }
 
-/// Replace a paste buffer from UTF-8 text.
+/// Replace a paste buffer with nonempty UTF-8 text via [`set_buffer_bytes`].
 pub async fn set_buffer(name: &str, content: &str, socket: Option<&str>) -> Result<()> {
     set_buffer_bytes(name, content.as_bytes(), socket).await
 }
 
 /// Append UTF-8 text to an existing paste buffer (creates the buffer when missing).
 ///
-/// Large local buffers spill through a temp file; remote SSH always rewrites in memory.
+/// Calls for the same socket and name serialize within this process, but other
+/// writers can race the read and replacement. Large local buffers use a temporary
+/// file. Over SSH the entire buffer is downloaded and uploaded again.
 pub async fn append_buffer(name: &str, content: &str, socket: Option<&str>) -> Result<()> {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (resolve_socket(socket), name).hash(&mut hash);
@@ -977,7 +1002,9 @@ pub async fn append_buffer(name: &str, content: &str, socket: Option<&str>) -> R
     }
 }
 
-/// Rename in tmux, preserving replacement semantics on older servers.
+/// Rename a paste buffer, replacing any existing destination. On older tmux
+/// versions replacement uses a copy followed by a separate delete, so both
+/// names can remain if deletion fails.
 pub async fn rename_buffer(from: &str, to: &str, socket: Option<&str>) -> Result<()> {
     if from == to {
         if list_buffers(socket).await?.iter().any(|b| b.name == from) {
@@ -1717,7 +1744,9 @@ fn search_texts(
     })
 }
 
-/// Pure search over a single UTF-8 buffer (no tmux interaction).
+/// Search UTF-8 text without contacting tmux. Match offsets and cursors count
+/// bytes from the start of `text`. Empty queries, zero-length regex hits and
+/// cursors that split a UTF-8 character are errors.
 pub fn search_text(
     buffer_name: &str,
     text: &str,
@@ -1941,7 +1970,9 @@ fn subsearch_text_view(
     })
 }
 
-/// Pure anchor-scoped subsearch over a single UTF-8 buffer (no tmux interaction).
+/// Search an anchor and its surrounding context without contacting tmux.
+/// The anchor offset and length count bytes. Window edges round outward to
+/// whole UTF-8 characters. Regex anchors refer to this window even on resume.
 pub fn subsearch_text(
     buffer: &str,
     text: &str,
@@ -2021,10 +2052,16 @@ async fn load_buffer_window(
     }
 }
 
-/// Search one or more paste buffers with literal/regex matching and optional fuzzy scoring.
+/// Search UTF-8 paste buffers in the given order, ignoring duplicate names.
+/// `None` selects all listed buffers; an empty list selects none.
 ///
-/// Loads windowed slices (streaming large buffers to disk when over the threshold),
-/// respects per-buffer resume offsets, and returns match metadata plus truncation cursors.
+/// Each fetch transfers the entire buffer. A reported size above
+/// `streaming_threshold_bytes` routes it through a local temporary file before
+/// reading the search window. [`SearchOptions`] limits matching, not transfer.
+///
+/// While `truncated_buffers` is nonempty, pass the entire `resume_from_offset`
+/// map back with the same query and buffers. Cursors are byte positions, not
+/// snapshots: changes between calls can skip or repeat hits.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_buffers(
     names: Option<Vec<String>>,
@@ -2136,7 +2173,10 @@ pub async fn search_buffers(
     search_texts(buffer_texts, query, mode, options)
 }
 
-/// Search within a byte window around a prior match anchor in one paste buffer.
+/// Search around a prior match in the current paste buffer. The anchor is a
+/// byte range, not a check that the original match still exists. Fetching uses
+/// the same local temporary file threshold as [`search_buffers`]; offsets remain
+/// absolute as in [`subsearch_text`].
 #[allow(clippy::too_many_arguments)]
 pub async fn subsearch_buffer(
     buffer: &str,
@@ -2403,13 +2443,13 @@ pub async fn split_pane(
     })
 }
 
-/// Destroy a session target and all of its windows/panes.
+/// Destroy a session. Windows linked to other sessions survive.
 pub async fn kill_session(session_id: &str, socket: Option<&str>) -> Result<()> {
     execute_tmux_with_socket(&["kill-session", "-t", session_id], socket).await?;
     Ok(())
 }
 
-/// Destroy a window target (and its panes).
+/// Destroy a window and its panes, removing it from every linked session.
 pub async fn kill_window(window_id: &str, socket: Option<&str>) -> Result<()> {
     execute_tmux_with_socket(&["kill-window", "-t", window_id], socket).await?;
     Ok(())
@@ -2421,19 +2461,21 @@ pub async fn kill_pane(pane_id: &str, socket: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Name of the private paste buffer that holds a tracked command's exit code.
+/// Derive the tracked command's exit-code buffer name. It contains the secret
+/// verbatim and is visible to clients that can list buffers on this server.
 pub fn exit_code_buffer_name(secret: &str) -> String {
     format!("tmux-mcp-ec-{secret}")
 }
 
-/// Channel name used with `tmux wait-for` for a tracked command.
+/// Derive the tracked command's `wait-for` channel. Like the buffer name,
+/// the channel contains the secret and should not be logged.
 pub fn wait_signal_name(secret: &str) -> String {
     format!("tmux-mcp-{secret}")
 }
 
-/// Block until a pane signals `tmux wait-for -S <channel>` (or the server errors).
-///
-/// Does **not** use the global tmux semaphore so long waits do not stall other ops.
+/// Wait for a tmux channel signal, not the shell exit status. This client
+/// bypasses the ordinary deadline and concurrency limit. Drop the future to
+/// stop waiting without interrupting the pane.
 pub async fn wait_for_signal(channel: &str, socket: Option<&str>) -> Result<()> {
     let command = build_tmux_command(&["wait-for", channel], socket)?;
     let output = process::wait_for_signal(command).await?;
@@ -2479,7 +2521,8 @@ pub async fn delete_exit_code_buffer(secret: &str, socket: Option<&str>) -> Resu
 
 /// Build `tmux -S <socket>` argv fragment for embedding in a pane shell command.
 ///
-/// Returns an empty string when no socket is resolved (caller uses default tmux).
+/// Returns bare `tmux` when no socket is resolved. The command runs inside
+/// the pane, so it needs no SSH prefix even for a remote target.
 pub fn shell_tmux_prefix(socket: Option<&str>) -> String {
     match resolve_socket(socket) {
         Some(path) => format!("tmux -S {}", shell_single_quote(&path)),
@@ -2502,7 +2545,9 @@ pub fn shell_single_quote(value: &str) -> String {
     out
 }
 
-/// Inject keystrokes into a pane (`-l` when `literal` so shell metacharacters stay raw).
+/// Type into a pane without adding Enter. Literal mode suppresses tmux key-name
+/// lookup, not interpretation by the receiving program. Large literal sends
+/// use multiple calls, so an error can leave a prefix already typed.
 pub async fn send_keys(
     pane_id: &str,
     keys: &str,
@@ -2573,7 +2618,8 @@ pub fn parse_hex_tokens(hex: &str) -> Result<Vec<String>> {
 /// Max hex byte tokens per `send-keys -H` call, to stay clear of argv/tmux limits.
 const MAX_HEX_TOKENS_PER_CALL: usize = 1000;
 
-/// Send raw bytes to a pane via tmux `send-keys -H`.
+/// Validate all hex tokens before sending bytes with `send-keys -H`.
+/// Delivery is chunked, so a later failure does not undo earlier input.
 pub async fn send_keys_hex(pane_id: &str, hex: &str, socket: Option<&str>) -> Result<()> {
     let tokens = parse_hex_tokens(hex)?;
     send_hex_checked(pane_id, &tokens, socket, || std::future::ready(Ok(()))).await
@@ -2600,7 +2646,8 @@ const MAX_LITERAL_CHUNK_BYTES: usize = 4000;
 
 /// Paste UTF-8 into a pane via a disposable paste buffer (`paste-buffer -p -d`).
 ///
-/// Cleans up the staging buffer if paste fails after set-buffer succeeds.
+/// Empty input does nothing. Cleanup after a failed paste is best effort;
+/// cancellation after upload can leave the staging buffer on the server.
 pub async fn paste_text(pane_id: &str, content: &str, socket: Option<&str>) -> Result<()> {
     paste_text_checked(pane_id, content, socket, std::future::ready(Ok(()))).await
 }

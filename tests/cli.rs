@@ -1,3 +1,6 @@
+//! Check startup diagnostics and clean EOF in a child process so configuration
+//! and routing overrides cannot leak into the test runner.
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;

@@ -1,4 +1,5 @@
-//! Paste buffer storage, file transfer and search tools.
+//! Paste buffer tools scope reads and searches to a tmux socket. File transfers
+//! also resolve the path and allowed directories on the host running tmux.
 use super::*;
 /// `show-buffer`: read a paste buffer with optional byte window.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -274,6 +275,8 @@ impl TmuxMcpServer {
                         }
                     }
                     Err(_) => {
+                        // A new file has no canonical path. Rule out a dangling
+                        // symlink before authorizing the parent and filename.
                         match tmux::remote_path_is_symlink(&remote_candidate).await {
                             Ok(true) => {
                                 return Ok(CallToolResult::error(vec![Content::text(format!(

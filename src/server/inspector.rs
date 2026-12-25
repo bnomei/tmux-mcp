@@ -1,4 +1,6 @@
-//! Read-only pane snapshots and the static, offline MCP App that renders them.
+//! The Pane Inspector serves a static MCP App and read-only snapshots.
+//! On refresh, `targetId` guards against pane replacement. `knownRevision`
+//! only saves response bytes; it never skips authorization or capture.
 use super::*;
 use rmcp::model::{CacheScope, MetaObject, ReadResourceResult};
 use serde_json::json;

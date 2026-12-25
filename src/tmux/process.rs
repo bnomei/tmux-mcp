@@ -1,5 +1,7 @@
-//! One lifetime for a tmux/SSH client and all its pipes. Never signal the
-//! process group: a tmux server or user shell may outlive the client.
+//! Tie a local tmux or SSH client and its pipes to the calling future.
+//! On cancellation, target only the client, never its process group: the
+//! tmux server and pane shells may outlive it. Closing SSH does not establish
+//! whether the remote command ran.
 
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -40,6 +42,9 @@ pub(super) async fn ssh(args: Vec<String>) -> Result<Output> {
     run(command, None, None).await
 }
 
+/// The deadline includes waiting for a client slot and transferring data.
+/// A nonzero exit is returned for the caller to interpret. With `path`, stdout
+/// goes directly to that local file and the returned stdout vector stays empty.
 pub(super) async fn run(
     command: Command,
     input: Option<&[u8]>,
@@ -58,7 +63,8 @@ pub(super) async fn run(
     })?
 }
 
-/// A signal wait lives until the tracker drops it, without occupying a slot.
+/// Keep long-lived signal waits out of the pool so clients that trigger
+/// the signals can still acquire slots.
 pub(super) async fn wait_for_signal(command: Command) -> Result<Output> {
     collect(command, None, None).await
 }
@@ -155,7 +161,8 @@ mod tests {
         };
         drop(stream);
         timeout(Duration::from_secs(2), async {
-            // Signal 0 only probes existence. A zombie still has a PID.
+            // SAFETY: kill takes scalar arguments only. Signal 0 probes the
+            // child's PID without delivering a signal. A zombie still has a PID.
             while unsafe { libc::kill(pid, 0) } == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

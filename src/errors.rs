@@ -1,7 +1,7 @@
-//! Domain error taxonomy for policy, tmux process, and parse failures.
+//! Distinguish configuration, authorization and tmux failures from shell outcomes.
 //!
-//! MCP tools typically surface these as structured or text tool errors rather than
-//! panicking; policy denials are intentional client-visible failures.
+//! Shell exit codes belong to [`crate::commands::CommandSnapshot`], even on failure.
+//! A lookup error alone says nothing about whether the pane still exists.
 
 #![allow(dead_code)]
 
@@ -10,29 +10,44 @@ use thiserror::Error;
 /// Convenience result type for tmux-mcp-rs operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Error variants returned across the library and MCP tool boundary.
+/// Failures reported by the Rust API when it cannot perform an operation.
 ///
-/// Prefer mapping these to MCP tool errors rather than panicking. Policy denials
-/// are intentional client-visible failures, not server faults.
+/// Match variants rather than parsing diagnostic strings. Messages may include
+/// caller input or process diagnostics; review them before logging or sharing.
 #[derive(Debug, Error)]
 pub enum Error {
     /// Configuration file IO or TOML/schema failure (including invalid regex patterns).
     #[error("config error: {message}")]
-    Config { message: String },
+    Config {
+        /// The setting, expression or file operation that prevented startup.
+        message: String,
+    },
 
     /// Security policy denied the requested tool, target, path, or command.
     #[error("policy denied: {message}")]
-    PolicyDenied { message: String },
+    PolicyDenied {
+        /// The rejected operation or target and the policy constraint it failed.
+        message: String,
+    },
 
-    /// tmux (or SSH-wrapped tmux) process failed or returned a non-zero status.
+    /// The tmux operation failed locally or over SSH.
     #[error("tmux error: {message}")]
-    Tmux { message: String },
+    Tmux {
+        /// Process diagnostics or the operation that could not be confirmed.
+        message: String,
+    },
 
     /// Tabular or marker output from tmux could not be parsed into DTOs.
     #[error("parse error: {message}")]
-    Parse { message: String },
+    Parse {
+        /// Why the returned data could not be interpreted.
+        message: String,
+    },
 
-    /// Caller-supplied arguments failed validation before any process spawn.
+    /// The request is invalid for the supplied arguments or current target state.
     #[error("invalid argument: {message}")]
-    InvalidArgument { message: String },
+    InvalidArgument {
+        /// The unmet precondition, which may depend on a live tmux lookup.
+        message: String,
+    },
 }

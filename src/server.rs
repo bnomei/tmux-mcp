@@ -124,10 +124,8 @@ use crate::types::{
     BufferInfo, BufferSearchOutput, ClientInfo, CommandStatus, Pane, SearchMode, Session, Window,
 };
 
-/// stdio MCP server: policy-gated tool router, command tracker, and dynamic resources.
-///
-/// Constructed once at process start. Policy removes denied tool routes at build
-/// time and re-checks sockets/sessions/panes/commands/paths on each call.
+/// Adapter for one stdio client. Handler clones share the command tracker,
+/// security policy and topology notifications with the service owner.
 #[derive(Clone)]
 pub struct TmuxMcpServer {
     pub(super) tracker: Arc<CommandTracker>,
@@ -246,6 +244,8 @@ impl TmuxMcpServer {
         #[cfg(feature = "special-keys")]
         router.merge(Self::special_keys_tool_router());
         Self::apply_tool_policy(&mut router, &policy);
+        // Both tools can return a command snapshot. Execution also advertises
+        // Native Tasks, whose results must remain retrievable under this policy.
         if !router.has_route("get-command-result") {
             router.remove_route("execute-command");
             router.remove_route("cancel-command");

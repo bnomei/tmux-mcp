@@ -1,8 +1,8 @@
-//! CLI entrypoint for the tmux-mcp-rs stdio MCP server.
+//! Resolve startup policy and process-wide tmux routing before serving MCP over stdio.
 //!
-//! Loads optional `config.toml`, applies socket/SSH overrides via env, gates on
-//! tmux 3.x when the version is detectable, then serves tools over stdio until
-//! Ctrl-C / SIGTERM.
+//! Only `--config` loads TOML. A detected tmux older than 3.0 stops startup;
+//! an unavailable version probe leaves connection errors to individual calls.
+//! Diagnostics go to stderr so stdout stays available for protocol messages.
 
 use std::path::PathBuf;
 

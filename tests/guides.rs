@@ -1,5 +1,8 @@
-//! Exercise the packaged guides and prompt over modern stdio outside the checkout.
 #![cfg(unix)]
+
+//! Run the stdio server outside the checkout to verify it serves embedded skills.
+//! A scripted tmux supplies changing session visibility and records unexpected
+//! operations so guide reads and handoffs can be checked without a real server.
 
 use rmcp::model::SkillResource;
 use serde_json::{json, Value};

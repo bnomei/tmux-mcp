@@ -1,4 +1,5 @@
-//! Session, window, pane and client tools.
+//! Inventory, capture and layout tools for a selected tmux socket. Session
+//! restrictions also apply to indirect targets such as panes and client TTYs.
 use super::*;
 /// `socket-for-path`: derive a deterministic isolated socket from a project path.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -707,6 +708,8 @@ impl TmuxMcpServer {
         }
         match tmux::kill_pane(&input.0.pane_id, socket.as_deref()).await {
             Ok(()) => {
+                // The tracker verifies which pane lifetime ended and retains
+                // command history for later result reads.
                 self.tracker
                     .purge_pane(&input.0.pane_id, socket.as_deref())
                     .await;
@@ -721,7 +724,6 @@ impl TmuxMcpServer {
         }
     }
 
-    // Feature candidate tools
     #[tool(
         name = "get-current-session",
         description = "Get the tmux session this server is running in. Use to anchor actions when the agent is attached to a session and you want to avoid targeting the wrong session.",

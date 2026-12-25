@@ -1,5 +1,9 @@
 #![cfg_attr(target_os = "linux", allow(dead_code, unused_imports))]
 
+//! Check byte cursors, UTF-8 boundaries and match budgets across search pages.
+//! The optional corpus exercises probe-and-refine workflows off Linux. The
+//! synthetic paging cases run without that corpus.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;

@@ -1,3 +1,6 @@
+//! Tracker regressions use a tmux stub to vary pane identity, interrupt races
+//! and exit reporting independently of the keys actually sent.
+
 use super::*;
 use crate::test_support::TmuxStub;
 use tempfile::NamedTempFile;

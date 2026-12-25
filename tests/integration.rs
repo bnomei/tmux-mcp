@@ -1,7 +1,7 @@
-//! Integration tests for tmux-mcp-rs.
+//! Exercise real tmux layouts, input, paste buffers and tracked shell outcomes.
 //!
-//! These tests require tmux, Bash, Zsh and Fish; they create an isolated server via a temp socket.
-//! Run with: TMUX_MCP_INTEGRATION=1 cargo test --locked --test integration
+//! Each fixture owns a temporary socket. Install tmux, Bash, Zsh and Fish and
+//! run `TMUX_MCP_INTEGRATION=1 cargo test --locked --test integration`.
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,12 +14,10 @@ use tmux_mcp_rs::types::{CommandStatus, ShellType};
 /// Unique counter for test session names to avoid collisions.
 static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
-/// Check if integration tests should run.
 fn should_run_integration_tests() -> bool {
     std::env::var("TMUX_MCP_INTEGRATION").is_ok()
 }
 
-/// Generate a unique test session name.
 fn unique_session_name(prefix: &str) -> String {
     let count = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     format!("{}-{}-{}", prefix, std::process::id(), count)

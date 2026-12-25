@@ -1,7 +1,8 @@
 //! Process stubs for unit tests that must not call a real tmux or ssh binary.
 //!
-//! Installs temporary `tmux` and `ssh` scripts on `PATH` and restores env on drop.
-//! Responses are driven by `TMUX_STUB_*` environment variables.
+//! Keep the fixture alive until child processes finish. It serializes changes
+//! to `PATH` and `TMUX_STUB_*` among fixtures in this process and restores the
+//! environment on drop. The SSH stub runs the supplied remote command locally.
 
 use std::env;
 use std::ffi::{OsStr, OsString};

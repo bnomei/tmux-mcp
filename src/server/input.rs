@@ -1,4 +1,6 @@
-//! Interactive typing, paste and special keys share recipient reservations.
+//! Interactive input reserves all recipients, including synchronized panes,
+//! until the call returns or is dropped. The lease blocks tracked dispatch
+//! but cannot prevent tmux from changing the recipients between sends.
 use super::*;
 /// `send-keys` (feature `interactive`): raw key injection without command tracking.
 #[cfg(feature = "interactive")]
@@ -51,7 +53,6 @@ pub struct PasteTextInput {
 #[cfg(feature = "interactive")]
 #[tool_router(router = interactive_tool_router, vis = "pub(super)")]
 impl TmuxMcpServer {
-    // Dedicated terminal interaction tools
     #[tool(
         name = "send-keys",
         description = "Send keystrokes to a pane. Use for interactive programs; prefer execute-command for shell commands.",
@@ -236,6 +237,7 @@ impl TmuxMcpServer {
             Ok(lease) => lease,
             Err(e) => return Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
         };
+        // Pass the future unpolled so the adapter rechecks after staging the buffer.
         match tmux::paste_text_checked(
             &input.0.pane_id,
             &input.0.content,

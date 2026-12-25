@@ -1,5 +1,9 @@
-//! TMUX_MCP_INTEGRATION=1 cargo test --test protocol
 #![cfg(unix)]
+
+//! Exercise ordinary commands, native Tasks and resource subscriptions through
+//! the stdio binary against isolated tmux servers. Each request supplies its own
+//! client capabilities so a single connection can exercise both result paths.
+//! Run with `TMUX_MCP_INTEGRATION=1 cargo test --locked --test protocol`.
 
 use serde_json::{json, Value};
 use std::{

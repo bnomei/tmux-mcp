@@ -1,4 +1,5 @@
-//! A worker exclusively owns its wrapper secret, waiter and interrupt receiver.
+//! One worker owns dispatch, exit proof and interrupt requests for a tracked
+//! command. An ambiguous send reserves the pane even after the result expires.
 use super::*;
 use tokio::time::sleep;
 
@@ -174,6 +175,8 @@ impl CommandTracker {
             else {
                 return;
             };
+            // Exit proof frees the pane before capture. A slow or failed read
+            // can cost us output, but cannot delay the next command.
             lane.owner = Owner::Idle;
             let r = reg.records.get_mut(&id).unwrap();
             r.view.execution.reason = None;
@@ -296,6 +299,7 @@ impl CommandTracker {
             .is_ok_and(|live| !live.is_some_and(|t| t.key == *key))
     }
 
+    /// Late proof releases the lane without revising a published tracking error.
     async fn recover(&self, id: CommandId, key: &PaneKey, secret: &str) {
         loop {
             sleep(Duration::from_secs(5)).await;

@@ -1,4 +1,5 @@
-//! The command tools and native Tasks project the same authoritative record.
+//! Command tools and Native Tasks share one Tracked Command record. A completed
+//! task means the tool result is ready, even when it reports a failed shell exit.
 use super::*;
 use crate::commands::{CommandRecord, CommandSpec};
 use rmcp::model::{
@@ -281,6 +282,8 @@ impl TmuxMcpServer {
         {
             return Err(rejected("unavailable", e));
         }
+        // Completion can win during the wait or authorization. The tracker
+        // decides issuance and copies the snapshot under the same lock.
         let Some(record) = self.tracker.record(id, issue).await else {
             return Err(rejected("unavailable", "Command expired"));
         };

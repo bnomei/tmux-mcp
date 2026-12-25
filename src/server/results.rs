@@ -1,3 +1,5 @@
+//! Pair readable tool output with structured MCP results. The router supplies
+//! an acknowledgement schema for handlers that return no entity.
 use super::buffers::ShowBufferInput;
 use super::topology::CapturePaneInput;
 use super::*;
@@ -78,6 +80,7 @@ pub(super) fn buffer(input: &ShowBufferInput, bytes: &[u8]) -> CallToolResult {
     let end = offset_bytes
         .saturating_add(max_bytes)
         .min(bytes.len() as u64) as usize;
+    // Slice before decoding: replacement characters can change byte offsets.
     let text = String::from_utf8_lossy(&bytes[start..end]);
     let slice = BufferSlice {
         text: &text,

@@ -1,4 +1,6 @@
-//! Request-scoped MCP negotiation, discovery and subscriptions.
+//! MCP discovery and request dispatch through the policy-filtered router.
+//! Resource subscriptions compare visible topology around successful tool
+//! mutations on the default socket, not changes made directly in tmux.
 use super::*;
 use rmcp::handler::server::{common::reject_cursor, tool::ToolCallContext};
 use rmcp::model::*;
@@ -399,6 +401,7 @@ impl ServerHandler for TmuxMcpServer {
             if change.sessions.is_empty() || ctx.accepted().resource_subscriptions.is_none() {
                 continue;
             }
+            // A subscribed name can change owners or fall out of scope before delivery.
             let Some(live) = self.visible_topology().await else {
                 continue;
             };

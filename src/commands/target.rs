@@ -1,5 +1,5 @@
-//! A target is an incarnation, not just a pane number. A single list across
-//! all sessions also sees windows linked into more than one session.
+//! Bind tracked commands and input leases to a specific tmux server and pane
+//! lifetime. Authorization covers every session linked to the target window.
 use super::*;
 
 #[derive(Clone, Debug)]
@@ -181,6 +181,9 @@ impl CommandTracker {
         Ok((matches!(lane.owner, Owner::Unconfirmed(_)), records))
     }
 
+    /// Check an MCP follow-up against the recorded route. With a session allowlist,
+    /// only verified absence or replacement permits using the last authorized
+    /// sessions. A failed lookup must not grant historical access.
     // r[impl tmux.policy.scope]
     pub(crate) async fn authorize_command(&self, id: &str, tool: &str) -> Result<()> {
         let id: CommandId = id.parse()?;
@@ -381,6 +384,8 @@ impl CommandTracker {
         self.reserve_input(keys, false)
     }
 
+    /// Reserve every recipient or none. A lease blocks new launches, not a
+    /// running job that may itself need input. Dropping it resumes dispatch.
     pub(super) fn reserve_input(&self, keys: Vec<PaneKey>, interrupt: bool) -> Result<InputLease> {
         let mut reg = self.lock();
         if reg.stopped {
@@ -425,6 +430,8 @@ pub(crate) struct InteractiveInput {
 
 #[cfg(any(feature = "interactive", feature = "special-keys"))]
 impl InteractiveInput {
+    /// Revalidate before each send: a local lease cannot freeze tmux window
+    /// membership, synchronization or session links.
     pub(crate) async fn recheck(&self) -> Result<()> {
         let tracker = &self.lease.tracker;
         let live = tracker

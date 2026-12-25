@@ -1,7 +1,8 @@
-//! Shared DTOs for tmux topology, paste buffers, buffer search, and tracked commands.
+//! Snapshots of tmux topology, paste buffers, search results and command status.
 //!
-//! These types cross the MCP tool/resource boundary as JSON (camelCase fields where
-//! noted) and also back in-process tracking state that is not serialized.
+//! IDs describe a particular tmux server at observation time. A window can be
+//! linked into several sessions, so a session ID describes the lookup context.
+//! Use [`crate::commands::CommandSnapshot`] for the outcome of a submitted command.
 
 #![allow(dead_code)]
 
@@ -64,11 +65,13 @@ pub struct PaneInfo {
     pub active: bool,
     /// Process cwd for the pane's foreground job (`#{pane_current_path}`).
     pub current_path: String,
-    /// Foreground command binary name/path; used to pick marker shell dialect.
+    /// Foreground program reported by tmux at the time of inspection.
     pub current_command: String,
+    /// Terminal columns available to the pane.
     pub width: u32,
+    /// Visible terminal rows, excluding scrollback.
     pub height: u32,
-    /// Pane process pid when tmux reports one.
+    /// PID of the first process in the pane, which may differ from the foreground job.
     pub pid: Option<u32>,
     /// True while the pane is in copy-mode or another tmux mode.
     pub in_mode: bool,
@@ -79,16 +82,19 @@ pub struct PaneInfo {
 pub struct WindowInfo {
     /// Window target id (`@N`).
     pub id: String,
+    /// Display name, which may change without changing the window ID.
     pub name: String,
     /// Owning session id (`$N`).
     pub session_id: String,
     /// True when this is the session's current window.
     pub active: bool,
-    /// Active layout algorithm string from tmux (`#{window_layout}`).
+    /// Serialized pane geometry from tmux (`#{window_layout}`).
     pub layout: String,
     /// Pane count in the window.
     pub panes: u32,
+    /// Window width in terminal columns before subdivision into panes.
     pub width: u32,
+    /// Window height in terminal rows before subdivision into panes.
     pub height: u32,
     /// True when a pane is zoomed to fill the window.
     pub zoomed: bool,
@@ -166,8 +172,8 @@ pub struct BufferSearchMatch {
 
 /// Structured result of a multi-buffer or anchor-scoped buffer search.
 ///
-/// Includes scan budgets, truncation/resume cursors, and optional fuzzy stats so
-/// clients can page large buffers without re-scanning completed ranges.
+/// Resume a bounded search with the returned byte cursors and the same query.
+/// Cursors describe positions within buffers, not immutable copies of their contents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BufferSearchOutput {
     /// Echo of the search query.
@@ -206,6 +212,7 @@ pub struct BufferSearchOutput {
     /// Per-buffer absolute byte cursors for the next page.
     #[serde(rename = "resumeFromOffset")]
     pub resume_from_offset: BTreeMap<String, u64>,
+    /// Hits on this page, each with its own buffer name and absolute byte range.
     pub matches: Vec<BufferSearchMatch>,
     /// Highest similarity among scored hits when similarity was enabled.
     #[serde(rename = "maxSimilarity")]
@@ -263,20 +270,23 @@ pub enum ShellType {
 pub enum CommandStatus {
     /// Accepted but waiting for the pane's tracked-command queue head.
     Queued,
-    /// Keys sent and side-channel watcher active.
+    /// The worker is launching, executing or collecting output. The next command
+    /// can start once exit is confirmed, before output collection finishes.
+    /// Passing the tracking deadline marks the snapshot overdue but keeps it running.
     Running,
     /// Side channel reported exit code 0.
     Completed,
-    /// Side channel reported non-zero exit code.
+    /// The shell reported a nonzero exit without a confirmed cancellation.
     Failed,
     /// Dequeued before launch or interrupted with a shell-reported exit 130.
     Cancelled,
-    /// Side channel lost, send failure after accept, or tracking deadline exceeded.
+    /// Tracking ended without exit proof. The snapshot reason distinguishes
+    /// `not_sent` from `outcome_unknown`; the latter may still occupy the pane.
     TrackingError,
 }
 
 impl CommandStatus {
-    /// True when the command will not change status further (except eviction).
+    /// Whether the recorded status is final. This does not imply the pane is free.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -297,30 +307,28 @@ impl CommandStatus {
     }
 }
 
-///
-/// Not serialized on the wire as-is; MCP tools project selected fields into tool output.
-/// Side-channel secrets are stored separately and never appear here.
+/// Internal execution state shared by ordinary tool results and native Tasks.
+/// Only selected fields reach clients. The worker keeps exit proof secrets separate.
 #[derive(Debug, Clone)]
 pub(crate) struct CommandExecution {
     /// Opaque command id returned by `execute-command`.
     pub id: String,
     /// Target pane id (`%N`) for this send.
     pub pane_id: String,
-    /// Original command text as requested by the client (not the wrapped form).
+    /// Unwrapped text held for dispatch and cleared when no longer needed.
     pub command: String,
     pub status: CommandStatus,
-    /// Present only after side-channel completion (or tracking_error path).
+    /// Published with a confirmed shell outcome, never inferred from a capture.
     pub exit_code: Option<i32>,
-    /// Optional bounded partial or final pane text between START/DONE markers.
-    /// `Some("")` means the bounded markers prove the command emitted no text;
-    /// `None` means no safely isolated output is currently available.
+    /// Final pane excerpt, possibly just a suffix if the start marker scrolled out.
+    /// `Some("")` is an empty capture; `None` means no excerpt is available.
     pub output: Option<String>,
     /// Whether the bounded pane capture could not recover complete output boundaries.
     /// This is independent of command completion, which is side-channel authoritative.
     pub output_truncated: bool,
     /// Human-readable explanation for a pending interrupt, cancellation, or tracking error.
     pub reason: Option<String>,
-    /// Accept time; used for abandon windows and `elapsed_ms` projection.
+    /// Start of elapsed time, including the wait for the pane.
     pub started_at: Instant,
     /// Set when status becomes terminal.
     pub completed_at: Option<Instant>,

@@ -1,4 +1,6 @@
-//! Embedded Skills and read-only session discovery. Only live topology needs a socket.
+//! Embedded Skills follow workflow tool permissions without contacting tmux.
+//! Session Handoff and argument completion use live, authorized topology on
+//! the default socket without capturing terminal output.
 use super::*;
 use rmcp::handler::server::common::reject_cursor;
 use rmcp::model::{

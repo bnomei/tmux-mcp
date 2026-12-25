@@ -1,3 +1,5 @@
+//! Adapter contract tests compare policy-filtered discovery with direct calls
+//! and resource reads, using a tmux stub for controlled target changes.
 use super::buffers::*;
 #[cfg(feature = "interactive")]
 use super::input::*;

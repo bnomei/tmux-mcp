@@ -1,3 +1,6 @@
+//! Build the authorized resource catalog before paging or comparing session
+//! trees for subscriptions. Direct `tmux://` reads check the live target on
+//! the default socket independently of any prior listing.
 use super::*;
 use crate::types::{SessionTree, WindowTree};
 use rmcp::model::{CacheScope, ListResourcesResult, PaginatedRequestParams};
@@ -170,6 +173,8 @@ impl TmuxMcpServer {
                                 ));
                         }
                     }
+                    // Individual panes can be visible even when the whole window
+                    // must be omitted from window metadata and session trees.
                     if !all_allowed {
                         continue;
                     }
