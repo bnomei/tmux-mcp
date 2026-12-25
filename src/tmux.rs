@@ -461,22 +461,37 @@ pub async fn canonicalize_remote_path(path: &str) -> Result<String> {
 
 /// Check whether a remote path is a symlink (`test -L`) over SSH.
 pub async fn remote_path_is_symlink(path: &str) -> Result<bool> {
+    remote_path_test("-L", path).await
+}
+
+async fn remote_path_test(flag: &str, path: &str) -> Result<bool> {
     let mut ssh_args = get_ssh_args()?.ok_or_else(|| Error::InvalidArgument {
-        message: "remote symlink check requires TMUX_MCP_SSH".to_string(),
+        message: "remote path check requires TMUX_MCP_SSH".to_string(),
     })?;
-    ssh_args.push(build_remote_command("test", &["-L", path]));
+    ssh_args.push(build_remote_command("test", &[flag, path]));
 
     let output = Command::new("ssh")
         .args(&ssh_args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .await
         .map_err(|e| Error::Tmux {
-            message: format!("failed to spawn ssh for remote symlink validation: {e}"),
+            message: format!("failed to spawn ssh for remote path validation: {e}"),
         })?;
 
-    Ok(output.status.success())
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Tmux {
+            message: format!(
+                "remote path check failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }),
+    }
 }
 
 /// Create a remote directory with `mkdir -p` over SSH.
@@ -819,19 +834,15 @@ pub async fn list_buffers(socket: Option<&str>) -> Result<Vec<BufferInfo>> {
 
 /// Read a paste buffer as lossy UTF-8 (`None` name selects the top buffer).
 pub async fn show_buffer(name: Option<&str>, socket: Option<&str>) -> Result<String> {
-    let mut args = vec!["show-buffer"];
-    if let Some(name) = name {
-        args.push("-b");
-        args.push(name);
-    }
-    let stdout = execute_tmux_with_socket_bytes(&args, socket, None).await?;
+    let stdout = show_buffer_bytes(name, socket).await?;
     Ok(String::from_utf8_lossy(&stdout).to_string())
 }
 
 /// Read a paste buffer as raw bytes without UTF-8 validation.
 pub async fn show_buffer_bytes(name: Option<&str>, socket: Option<&str>) -> Result<Vec<u8>> {
     let mut args = vec!["show-buffer"];
-    if let Some(name) = name {
+    let name = name.map(|s| metadata_arg(s, false));
+    if let Some(name) = name.as_deref() {
         args.push("-b");
         args.push(name);
     }
@@ -845,7 +856,8 @@ pub async fn show_buffer_to_file(
     socket: Option<&str>,
 ) -> Result<()> {
     let mut args = vec!["show-buffer"];
-    if let Some(name) = name {
+    let name = name.map(|s| metadata_arg(s, false));
+    if let Some(name) = name.as_deref() {
         args.push("-b");
         args.push(name);
     }
@@ -897,25 +909,53 @@ fn read_window_from_file(path: &Path, start: u64, len: u64) -> Result<Vec<u8>> {
 
 /// Write a paste buffer to a filesystem path (caller must pass a policy-resolved path).
 pub async fn save_buffer(name: &str, path: &str, socket: Option<&str>) -> Result<()> {
-    execute_tmux_with_socket(&["save-buffer", "-b", name, "--", path], socket).await?;
+    let name = metadata_arg(name, false);
+    let path = metadata_arg(path, true);
+    execute_tmux_with_socket(&["save-buffer", "-b", &name, "--", &path], socket).await?;
     Ok(())
 }
 
 /// Replace a paste buffer from a filesystem path (caller must pass a policy-resolved path).
 pub async fn load_buffer(name: &str, path: &str, socket: Option<&str>) -> Result<()> {
-    execute_tmux_with_socket(&["load-buffer", "-b", name, "--", path], socket).await?;
+    // tmux reports success for zero bytes but leaves the old buffer untouched.
+    let nonempty = if ssh_enabled()? {
+        remote_path_test("-s", path).await?
+    } else {
+        tokio::fs::metadata(path)
+            .await
+            .map_err(|e| Error::Tmux {
+                message: format!("failed to read buffer file metadata: {e}"),
+            })?
+            .len()
+            > 0
+    };
+    if !nonempty {
+        return Err(Error::InvalidArgument {
+            message: "load-buffer requires a nonempty file".into(),
+        });
+    }
+    let name = metadata_arg(name, false);
+    let path = metadata_arg(path, true);
+    execute_tmux_with_socket(&["load-buffer", "-b", &name, "--", &path], socket).await?;
     Ok(())
 }
 
 /// Remove a named paste buffer.
 pub async fn delete_buffer(name: &str, socket: Option<&str>) -> Result<()> {
-    execute_tmux_with_socket(&["delete-buffer", "-b", name], socket).await?;
+    let name = metadata_arg(name, false);
+    execute_tmux_with_socket(&["delete-buffer", "-b", &name], socket).await?;
     Ok(())
 }
 
 /// Replace a paste buffer via `load-buffer` stdin (avoids argv size limits).
 pub async fn set_buffer_bytes(name: &str, content: &[u8], socket: Option<&str>) -> Result<()> {
-    let load_args = ["load-buffer", "-b", name, "-"];
+    if content.is_empty() {
+        return Err(Error::InvalidArgument {
+            message: "tmux cannot store an empty buffer; use delete-buffer to remove it".into(),
+        });
+    }
+    let name = metadata_arg(name, false);
+    let load_args = ["load-buffer", "-b", &name, "-"];
     execute_tmux_with_socket_bytes(&load_args, socket, Some(content)).await?;
     Ok(())
 }
@@ -956,8 +996,7 @@ pub async fn append_buffer(name: &str, content: &str, socket: Option<&str>) -> R
             .map_err(|e| Error::Tmux {
                 message: format!("failed to append temp buffer: {e}"),
             })?;
-        execute_tmux_with_socket(&["load-buffer", "-b", name, "--", &path], socket).await?;
-        Ok(())
+        load_buffer(name, &path, socket).await
     } else {
         let mut existing_bytes = show_buffer_bytes(Some(name), socket).await?;
         existing_bytes.extend_from_slice(content.as_bytes());
@@ -975,7 +1014,10 @@ pub async fn rename_buffer(from: &str, to: &str, socket: Option<&str>) -> Result
             message: format!("no buffer {from}"),
         });
     }
-    match execute_tmux_with_socket(&["set-buffer", "-b", from, "-n", to], socket).await {
+    let source = metadata_arg(from, false);
+    let destination = metadata_arg(to, false);
+    match execute_tmux_with_socket(&["set-buffer", "-b", &source, "-n", &destination], socket).await
+    {
         Ok(_) => return Ok(()),
         // tmux 3.0 refuses to replace an existing destination with -n.
         Err(Error::Tmux { message }) if message == format!("buffer {to} already exists") => {}

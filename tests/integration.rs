@@ -897,7 +897,6 @@ async fn test_workflow_buffer_roundtrip() {
     let session_name = unique_session_name("workflow-buffer");
     fixture.track_session(&session_name);
 
-    use tempfile::NamedTempFile;
     use tmux_mcp_rs::tmux;
 
     let socket = fixture.socket();
@@ -907,15 +906,12 @@ async fn test_workflow_buffer_roundtrip() {
         .await
         .expect("create session");
 
-    let buffer_name = format!("buffer-{session_name}");
+    let buffer_name = format!("buffer-{session_name};");
     let buffer_value = format!("buffer-value-{session_name}");
 
-    tmux::execute_tmux_with_socket(
-        &["set-buffer", "-b", &buffer_name, &buffer_value],
-        socket_opt,
-    )
-    .await
-    .expect("set buffer");
+    tmux::set_buffer(&buffer_name, &buffer_value, socket_opt)
+        .await
+        .expect("set buffer");
 
     let buffers = tmux::list_buffers(socket_opt).await.expect("list buffers");
     assert!(buffers.iter().any(|b| b.name == buffer_name));
@@ -925,13 +921,26 @@ async fn test_workflow_buffer_roundtrip() {
         .expect("show buffer");
     assert!(content.contains(&buffer_value));
 
-    let temp_file = NamedTempFile::new().expect("create temp file");
+    let temp_file = tempfile::Builder::new()
+        .suffix("#Work;")
+        .tempfile()
+        .unwrap();
     let path = temp_file.path().to_string_lossy().to_string();
+    assert!(tmux::set_buffer(&buffer_name, "", socket_opt)
+        .await
+        .is_err());
+    assert!(tmux::load_buffer(&buffer_name, &path, socket_opt)
+        .await
+        .is_err());
     tmux::save_buffer(&buffer_name, &path, socket_opt)
         .await
         .expect("save buffer");
     let saved = std::fs::read_to_string(&path).expect("read saved buffer");
     assert!(saved.contains(&buffer_value));
+    tmux::delete_buffer(&buffer_name, socket_opt).await.unwrap();
+    tmux::load_buffer(&buffer_name, &path, socket_opt)
+        .await
+        .unwrap();
 
     tmux::rename_buffer(&buffer_name, &buffer_name, socket_opt)
         .await

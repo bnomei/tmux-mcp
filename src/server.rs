@@ -1571,7 +1571,7 @@ impl TmuxMcpServer {
 
     #[tool(
         name = "load-buffer",
-        description = "Load a tmux paste buffer from a file. Use to import local files into tmux buffers for later search or inspection.",
+        description = "Load a nonempty file into a tmux paste buffer for search or inspection. An empty file leaves the buffer unchanged and returns an error.",
         annotations(open_world_hint = true)
     )]
     async fn load_buffer(
@@ -1670,7 +1670,7 @@ impl TmuxMcpServer {
 
     #[tool(
         name = "set-buffer",
-        description = "Create or replace a tmux paste buffer with UTF-8 content.",
+        description = "Create or replace a tmux paste buffer with nonempty UTF-8 content. Use delete-buffer to remove it.",
         annotations(destructive_hint = true)
     )]
     async fn set_buffer(
