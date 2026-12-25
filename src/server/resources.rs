@@ -83,9 +83,31 @@ impl TmuxMcpServer {
                 .is_ok();
 
         if can_publish_panes || can_publish_windows || can_publish_session_trees {
-            let sessions = tmux::list_sessions(socket.as_deref()).await.map_err(|e| {
-                McpError::internal_error(format!("Error listing tmux sessions: {e}"), None)
-            })?;
+            // r[impl tmux.resources.changes]
+            // Only subscription snapshots need an empty baseline before the first
+            // session and after the last. Keep static URIs and fail on other errors.
+            let empty_server = |message: &str| {
+                message == "no sessions"
+                    || socket.as_deref().is_some_and(|path| {
+                        message == format!("no server running on {path}")
+                            || message
+                                == format!("error connecting to {path} (No such file or directory)")
+                    })
+            };
+            let sessions = match tmux::list_sessions(socket.as_deref()).await {
+                Ok(sessions) => sessions,
+                Err(crate::errors::Error::Tmux { message })
+                    if trees.is_some() && empty_server(&message) =>
+                {
+                    Vec::new()
+                }
+                Err(e) => {
+                    return Err(McpError::internal_error(
+                        format!("Error listing tmux sessions: {e}"),
+                        None,
+                    ));
+                }
+            };
             for session in sessions {
                 if self
                     .policy

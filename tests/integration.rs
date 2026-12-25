@@ -570,8 +570,11 @@ async fn test_cancel_command_interrupts_running(
         .await
         .expect("execute command");
 
+    // A different route to the same tmux server must still queue behind the job.
+    let alias = socket.replace("/tmux.sock", "/./tmux.sock");
+    assert_ne!(alias, socket);
     let follow_up = tracker
-        .submit(CommandSpec::new(pane_id, "echo after-cancel").socket(socket))
+        .submit(CommandSpec::new(pane_id, "echo after-cancel").socket(alias))
         .await
         .expect("queue follow-up");
     // r[verify tmux.command.admission]

@@ -411,6 +411,9 @@ impl CommandTracker {
         self.check_sessions(&target.sessions)?;
         let key = target.key;
         let mut reg = self.lock();
+        if reg.stopped {
+            return Err(invalid("command tracker shut down"));
+        }
         if let Some(lane) = reg.lanes.get(&key) {
             if matches!(lane.owner, Owner::Unconfirmed(_)) {
                 return Err(invalid("unconfirmed command; use a new pane"));

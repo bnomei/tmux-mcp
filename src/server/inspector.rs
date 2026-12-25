@@ -373,8 +373,15 @@ mod tests {
             .lease_input(&["%1".into()], Some("a"))
             .await
             .unwrap();
-        let spec = crate::commands::CommandSpec::new("%1", "echo private").socket("a");
+        // tmux reports the same server socket through either spelling.
+        stub.set_var("TMUX_STUB_SOCKET_PATH", "a");
+        assert!(tracker
+            .lease_input(&["%1".into()], Some("./a"))
+            .await
+            .is_err());
+        let spec = crate::commands::CommandSpec::new("%1", "echo private").socket("./a");
         let id = tracker.submit(spec).await.unwrap();
+        stub.remove_var("TMUX_STUB_SOCKET_PATH");
         let summary = json!(server.inspect_queue("%1", Some("a")).await.unwrap());
         assert_eq!(summary["blocked"], false);
         let queue = &summary["queue"];

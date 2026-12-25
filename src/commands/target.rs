@@ -2,13 +2,41 @@
 //! all sessions also sees windows linked into more than one session.
 use super::*;
 
-#[derive(Clone, Hash, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PaneKey {
+    // Preserve the caller's authorized route, but aliases share the same lane.
     pub socket: Option<String>,
     pub pane: String,
+    server_socket: String,
     server_pid: u32,
     server_started_at: u64,
     pane_pid: u32,
+}
+
+impl PaneKey {
+    fn identity(&self) -> (&str, u32, u64, &str, u32) {
+        (
+            &self.server_socket,
+            self.server_pid,
+            self.server_started_at,
+            &self.pane,
+            self.pane_pid,
+        )
+    }
+}
+
+impl PartialEq for PaneKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for PaneKey {}
+
+impl std::hash::Hash for PaneKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,12 +60,12 @@ fn parse_target(rows: &str, pane: &str, socket: Option<&str>) -> Result<Option<T
     }
     for row in rows.lines() {
         let fields: Vec<_> = row.split('\t').collect();
-        let [pid, started, shell_pid, id, mode, sync, session, program, name, _window] =
+        let [pid, started, shell_pid, id, mode, sync, session, program, name, _window, path] =
             fields.as_slice()
         else {
             return Err(malformed());
         };
-        if !id.starts_with('%') || id[1..].parse::<u32>().is_err() {
+        if path.is_empty() || !id.starts_with('%') || id[1..].parse::<u32>().is_err() {
             return Err(malformed());
         }
         if *id != pane {
@@ -45,6 +73,7 @@ fn parse_target(rows: &str, pane: &str, socket: Option<&str>) -> Result<Option<T
         }
         let key = PaneKey {
             socket: socket.map(str::to_owned),
+            server_socket: (*path).into(),
             pane: pane.into(),
             server_pid: pid.parse().map_err(|_| malformed())?,
             server_started_at: started.parse().map_err(|_| malformed())?,
@@ -78,7 +107,7 @@ fn parse_target(rows: &str, pane: &str, socket: Option<&str>) -> Result<Option<T
 
 impl CommandTracker {
     async fn inventory(&self, socket: Option<&str>) -> Result<String> {
-        let format = "#{pid}\t#{start_time}\t#{pane_pid}\t#{pane_id}\t#{?pane_in_mode,1,0}\t#{pane_synchronized}\t#{session_id}\t#{pane_current_command}\t#{session_name}\t#{window_id}";
+        let format = "#{pid}\t#{start_time}\t#{pane_pid}\t#{pane_id}\t#{?pane_in_mode,1,0}\t#{pane_synchronized}\t#{session_id}\t#{pane_current_command}\t#{session_name}\t#{window_id}\t#{socket_path}";
         timeout(
             Duration::from_secs(5),
             tmux::execute_tmux_with_socket(&["list-panes", "-a", "-F", format], socket),
@@ -217,19 +246,25 @@ impl CommandTracker {
             .lock()
             .lanes
             .keys()
-            .filter(|k| k.pane == pane && k.socket == socket)
+            .filter(|k| k.pane == pane)
             .cloned()
             .collect();
         if candidates.is_empty() {
             return 0;
         }
-        let Ok(live) = self.lookup(pane, socket.as_deref()).await else {
+        let Ok(rows) = self.inventory(socket.as_deref()).await else {
+            return 0;
+        };
+        let Ok(live) = parse_target(&rows, pane, socket.as_deref()) else {
+            return 0;
+        };
+        let Some((_, server_socket)) = rows.lines().next().and_then(|r| r.rsplit_once('\t')) else {
             return 0;
         };
         let mut count = 0;
         let mut reg = self.lock();
         for key in candidates {
-            if live.as_ref().is_some_and(|t| t.key == key) {
+            if key.server_socket != server_socket || live.as_ref().is_some_and(|t| t.key == key) {
                 continue;
             }
             let Some(lane) = reg.lanes.remove(&key) else {
@@ -272,7 +307,7 @@ impl CommandTracker {
         let mut panes = std::collections::BTreeMap::new();
         for row in rows.lines() {
             let fields: Vec<_> = row.split('\t').collect();
-            let [_, _, _, id, _, sync @ ("0" | "1"), _, _, _, window] = fields.as_slice() else {
+            let [_, _, _, id, _, sync @ ("0" | "1"), _, _, _, window, _] = fields.as_slice() else {
                 return Err(invalid("cannot verify synchronized panes"));
             };
             let scope = (*window, *sync == "1");

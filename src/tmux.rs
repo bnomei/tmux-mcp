@@ -274,7 +274,8 @@ fn quote_remote_arg(arg: &str) -> String {
 }
 
 fn build_remote_tmux_command(socket_args: &[String], args: &[&str]) -> String {
-    std::iter::once("tmux")
+    ["tmux", "-u"]
+        .into_iter()
         .chain(socket_args.iter().map(String::as_str))
         .chain(args.iter().copied())
         .map(quote_remote_arg)
@@ -293,6 +294,8 @@ fn build_remote_command(program: &str, args: &[&str]) -> String {
 fn build_tmux_command(args: &[&str], socket: Option<&str>) -> Result<Command> {
     let socket_args = get_socket_args(socket);
 
+    // Force UTF-8 on both transports. In the C locale tmux otherwise replaces
+    // even the tabs delimiting pane identities with underscores.
     let command = if let Some(mut ssh_args) = get_ssh_args()? {
         ssh_args.push(build_remote_tmux_command(&socket_args, args));
         let mut cmd = Command::new("ssh");
@@ -300,7 +303,7 @@ fn build_tmux_command(args: &[&str], socket: Option<&str>) -> Result<Command> {
         cmd
     } else {
         let mut cmd = Command::new("tmux");
-        cmd.args(socket_args).args(args);
+        cmd.arg("-u").args(socket_args).args(args);
         cmd
     };
     Ok(command)
@@ -2897,7 +2900,7 @@ mod tests {
         );
         assert_eq!(
             command,
-            "tmux -S '/tmp/tmux sock; echo bad' rename-window -t @1 -- 'Bob'\"'\"'s window'"
+            "tmux -u -S '/tmp/tmux sock; echo bad' rename-window -t @1 -- 'Bob'\"'\"'s window'"
         );
     }
 

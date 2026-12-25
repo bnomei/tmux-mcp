@@ -239,15 +239,22 @@ async fn unknown_outcome_blocks_followups_even_without_record() {
 
 // r[verify tmux.command.uncertainty]
 #[tokio::test]
-async fn delayed_preflight_only_blocks_the_lane_after_typing_starts() {
-    for (change_at, expected) in [("2", "not_sent"), ("3", "outcome_unknown")] {
+async fn preflight_only_blocks_the_lane_after_typing_starts() {
+    // Inventory 1 selects the shell; 2 and 3 guard successive characters or chunks.
+    let long = || CommandSpec::new("%1", format!("echo {}", "x".repeat(8000)));
+    for (command, change_at, expected) in [
+        (spec().delay_ms(1), "2", "not_sent"),
+        (spec().delay_ms(1), "3", "outcome_unknown"),
+        (long(), "2", "not_sent"),
+        (long(), "3", "outcome_unknown"),
+    ] {
         let mut stub = TmuxStub::new();
         let log = NamedTempFile::new().unwrap();
         let count = NamedTempFile::new().unwrap();
         stub.set_var("TMUX_STUB_SEND_KEYS_LOG", log.path());
         let tracker = CommandTracker::new(ShellType::Bash);
         let lease = tracker.lease_input(&["%1".into()], None).await.unwrap();
-        let first = tracker.submit(spec().delay_ms(1)).await.unwrap();
+        let first = tracker.submit(command).await.unwrap();
         let next = tracker
             .submit(CommandSpec::new("%1", "echo next"))
             .await

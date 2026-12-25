@@ -24,6 +24,7 @@ impl Server {
         fs::write(
             &stub,
             r##"#!/bin/sh
+if [ "$1" = '-u' ]; then shift; fi
 if [ "$1" = '-S' ]; then shift 2; fi
 case "$1" in
   -V) echo 'tmux 3.5' ;;

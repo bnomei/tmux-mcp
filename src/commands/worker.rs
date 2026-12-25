@@ -26,7 +26,8 @@ impl CommandTracker {
         };
         r.running(State::Launching { attempted: false });
         let tracker = self.clone();
-        let key = key.clone();
+        // The preceding owner may have reached this lane through a socket alias.
+        let key = r.key.clone();
         let command = std::mem::take(&mut r.view.execution.command);
         let task = tokio::spawn(async move { tracker.run(id, key, command, delay).await });
         r.worker = Some(task.abort_handle());
@@ -222,25 +223,21 @@ impl CommandTracker {
         initial: &str,
     ) -> Result<()> {
         let socket = key.socket.as_deref();
+        let check = || async {
+            if self.preflight(id, key, "execute-command").await? != initial {
+                return Err(invalid("foreground changed"));
+            }
+            self.begin_send(id)
+        };
         if let Some(ms) = delay.filter(|ms| *ms > 0) {
-            for (index, ch) in wrapped.chars().enumerate() {
-                if self.preflight(id, key, "execute-command").await? != initial {
-                    return Err(invalid("foreground changed"));
-                }
-                if index == 0 {
-                    self.begin_send(id)?;
-                }
-                tmux::send_keys(&key.pane, &ch.to_string(), true, socket).await?;
+            for ch in wrapped.chars() {
+                tmux::send_keys_checked(&key.pane, &ch.to_string(), true, socket, check).await?;
                 sleep(Duration::from_millis(ms)).await;
             }
         } else {
-            self.begin_send(id)?;
-            tmux::send_keys(&key.pane, wrapped, true, socket).await?;
+            tmux::send_keys_checked(&key.pane, wrapped, true, socket, check).await?;
         }
-        if self.preflight(id, key, "execute-command").await? != initial {
-            return Err(invalid("foreground changed"));
-        }
-        tmux::send_keys(&key.pane, "Enter", false, socket).await
+        tmux::send_keys_checked(&key.pane, "Enter", false, socket, check).await
     }
 
     // r[impl tmux.command.cancel]

@@ -15,6 +15,7 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const TMUX_STUB_SCRIPT: &str = r#"#!/bin/sh
 socket=""
+if [ "$1" = "-u" ]; then shift; fi
 if [ "$1" = "-S" ]; then
   socket="$2"
   shift 2
@@ -60,7 +61,7 @@ case "$cmd" in
           printf '%s' "$count" > "$TMUX_STUB_INVENTORY_COUNT"
           if [ "$count" = "$TMUX_STUB_CHANGE_AT" ]; then rows="$TMUX_STUB_CHANGED_PANES"; fi
         fi
-        printf '%b\n' "$rows" | awk -F '\t' 'NF == 9 { $0 = $0 "\t@1" } { print }'
+        printf '%b\n' "$rows" | awk -F '\t' -v path="${TMUX_STUB_SOCKET_PATH:-${socket:-default}}" 'NF == 9 { $0 = $0 "\t@1" } { print $0 "\t" path }'
         exit 0 ;;
     esac
     printf '%b' "${TMUX_STUB_LIST_PANES:-%1\tpane-one\t1\n%2\tpane-two\t0}"

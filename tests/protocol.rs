@@ -56,8 +56,8 @@ impl Tmux {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tmux-mcp-rs"))
             .current_dir(dir)
             .env_clear()
-            // Without a UTF-8 locale tmux replaces list-panes field separators with underscores.
-            .env("LANG", "C.UTF-8")
+            // Exercise the minimal environment of a non-interactive SSH session.
+            .env("LANG", "C")
             .env(
                 "PATH",
                 std::env::join_paths(
@@ -176,6 +176,53 @@ impl Server {
             json!({"commandId":id,"waitMs":wait}),
             false,
         )
+    }
+}
+
+// r[verify tmux.resources.changes]
+#[test]
+fn test_subscription_invalidates_first_and_last_session() {
+    if std::env::var("TMUX_MCP_INTEGRATION").as_deref() != Ok("1") {
+        return;
+    }
+    let tmux = Tmux(tempfile::tempdir().unwrap());
+    let mut server = tmux.server("allowed_sessions=['wire']");
+    server.send(
+        "subscriptions/listen",
+        json!({"notifications":{"resourcesListChanged":true}}),
+        false,
+    );
+    let ack = server.receive();
+    assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+    assert_eq!(ack["params"]["notifications"]["resourcesListChanged"], true);
+
+    server.send(
+        "tools/call",
+        json!({"name":"create-session","arguments":{"name":"hidden"}}),
+        false,
+    );
+    let denied = server.receive();
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(matches!(
+        server.lines.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    for (name, args) in [
+        ("create-session", json!({"name":"wire"})),
+        ("kill-session", json!({"sessionId":"wire"})),
+    ] {
+        server.send("tools/call", json!({"name":name,"arguments":args}), false);
+        let mut messages = [server.receive(), server.receive()];
+        messages.sort_by_key(|m| m.get("id").is_some());
+        let [event, reply] = messages;
+        assert_eq!(reply["id"], server.id, "{name}: {reply}");
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        assert_eq!(event["method"], "notifications/resources/list_changed");
+        assert_eq!(
+            event["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            1
+        );
     }
 }
 
