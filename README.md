@@ -4,7 +4,9 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/bnomei/tmux-mcp/ci.yml?branch=main)](https://github.com/bnomei/tmux-mcp/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/tmux-mcp-rs)](LICENSE)
 
-Run commands in a real tmux terminal that you can attach to while an MCP client works. A §Tracked Command gives you a shell exit status even when the output has scrolled away. Use the [quick start](#use) to try it on an isolated socket or see the [1.0.0 migration notes](CHANGELOG.md) before upgrading.
+Give an MCP client a real tmux terminal, locally or over SSH. Manage sessions, windows and panes, run commands and search buffers. You can attach to the same session while the client works. [Start an isolated session](#start-an-isolated-session) to try it.
+
+Use [ordinary tools](#run-a-command-once) to run a command and collect its exit status even after the output scrolls away. Clients that support [MCP Tasks](#mcp-clients) can follow the same work as a task. Browse [session resources and guides](#resources-and-guides) for context or [inspect a pane](#pane-inspector) to see what’s on screen.
 
 > **The default policy is permissive.** A client can run commands, type into panes, read sensitive output and change sessions. A separate socket isolates terminals, not files or processes. Use a dedicated OS account or container for untrusted work.
 
@@ -24,7 +26,7 @@ Tool availability follows the build and runtime policy. Composite operations and
 ### Command results
 
 r[tmux.command.admission]
-Each accepted `execute-command` submits one command to a FIFO queue for that pane on that server and socket. The server rejects excess work before typing, with at most 32 waiting per pane, and checks the live target again before dispatch. A new call is a new submission, not a retry of the previous ID.
+Each accepted `execute-command` adds one §Tracked Command to a FIFO queue for that pane on that server and socket. The server rejects excess work before typing, with at most 32 waiting per pane, and checks the live target again before dispatch. A new call is a new submission, not a retry of the previous ID.
 
 r[tmux.command.receipt]
 If a command was accepted but the server cannot authorize the first result read, the error includes its `commandId` without output. Use `get-command-result` with that ID. Never resubmit the command to recover a missing result.
@@ -66,8 +68,10 @@ Tools return readable text alongside native JSON on success. Whole lists are arr
 r[tmux.buffer.search]
 `search-buffer` and `subsearch-buffer` return byte offsets and continuation cursors for bounded searches. Ordinary searches with a progress token report bytes scanned; cancelling the request stops the streaming read.
 
+### Resources and guides
+
 r[tmux.resources.catalog]
-Live `tmux://` resources describe the default socket. The server filters before paging by opaque cursor, with up to 100 resources per page. Cache hints are private: zero lifetime for live data and 60 seconds for stable catalogs and packaged files.
+Browse `tmux://` resources on the default socket. For example, read `tmux://session/$0/tree` to find the windows and panes in session `$0` without reading terminal output. The server filters before paging by opaque cursor, with up to 100 resources per page. Cache hints are private: zero lifetime for live data and 60 seconds for stable catalogs and packaged files.
 
 r[tmux.resources.changes]
 `subscriptions/listen` can invalidate authorized session trees after topology changes made through this server. Reread the tree after a notification or a gap; this is not a feed of external tmux activity.
@@ -78,8 +82,16 @@ r[tmux.skills.catalog]
 r[tmux.session.handoff]
 The `session-handoff` prompt gives a bounded §Session Handoff for an authorized `sessionId` on the default socket, without scrollback or command execution. Argument completion suggests only permitted targets.
 
+### Pane Inspector
+
 r[tmux.pane.inspector]
-`inspect-pane` returns plain text and JSON and links the read-only §Pane Inspector at `ui://tmux/inspector.html`. Inspection and refresh require `inspect-pane`, `list-panes` and `capture-pane`; queue summaries additionally require `get-command-result`. The App displays terminal content as literal text and does not send input.
+Call `inspect-pane` with `{"paneId":"%4","lines":100}` to read the screen as plain text and JSON. Clients that support MCP Apps can also show the read-only §Pane Inspector (`ui://tmux/inspector.html`). It displays terminal content as literal text and never sends input.
+
+| Light · Snapshot | Dark · Live |
+| :--- | :--- |
+| [![Light Pane Inspector showing a test run and one queued command](.github/images/inspector-light.png)](.github/images/inspector-light.png) | [![Dark Pane Inspector following the same test run as more results arrive](.github/images/inspector-dark.png)](.github/images/inspector-dark.png) |
+
+Inspection and refresh require `inspect-pane`, `list-panes` and `capture-pane`. With `get-command-result`, the inspector also shows running and queued commands.
 
 r[tmux.inspector.live]
 Choose **Live** to refresh the visible pane automatically, or **Pause** to stop. Scroll up to hold the current output and use **Jump to latest** to follow again. Refresh checks the original `targetId` and permissions every time. A matching `knownRevision` returns `unchanged: true` without another copy of the output. If access is denied or the pane is gone or replaced, the App clears the snapshot and stops polling.
@@ -137,7 +149,7 @@ For Amp, set the absolute socket path in `amp.mcpServers`. This example limits t
 3. For unfinished work call `get-command-result` with `{"commandId":"e87d1f50-186b-4881-8499-1ab4e99407f0","waitMs":5000}`, substituting the returned ID. To request interruption use `cancel-command` with just `commandId`. Neither follow-up accepts `socket`.
 4. A [2026-07-28 MCP](https://modelcontextprotocol.io/specification/2026-07-28) host receiving `resultType: "task"` polls `tasks/get` instead. Check the nested exit status, not just the outer task status. Never resubmit after an ambiguous response; inspect the pane and switch to a fresh isolated pane if the outcome remains unknown.
 
-Use `inspect-pane` with `{"paneId":"%4","lines":100}` for live context, not proof of success. Even plain text can expose secrets. App rendering and automatic guide selection depend on the host. For manual installation use the matching [command guide](skills/tmux-via-mcp/SKILL.md) and [buffer guide](skills/tmux-buffer-explorer/SKILL.md).
+Use the [Pane Inspector](#pane-inspector) for live context. Even plain text can expose secrets. If your client doesn’t discover skills over MCP, install the [command guide](skills/tmux-via-mcp/SKILL.md) and [buffer guide](skills/tmux-buffer-explorer/SKILL.md) manually.
 
 ### Configuration reference
 
@@ -204,4 +216,4 @@ Use `tmux_mcp_rs::serve_stdio` to host the server. For direct tracking, create a
 - [CLI](src/main.rs), [library](src/lib.rs), [MCP adapter](src/server.rs) and [policy](src/security.rs) define startup and tool availability.
 - [Tracker](src/commands.rs) and [tmux adapter](src/tmux.rs) own command outcomes and local or remote I/O.
 - [CLI tests](tests/cli.rs), [search tests](tests/search.rs) and [isolated tmux workflows](tests/integration.rs) cover the public interfaces.
-- [Release guide](docs/RELEASE.md) · [MIT license](LICENSE)
+- [Changelog](CHANGELOG.md) · [Release guide](docs/RELEASE.md) · [MIT license](LICENSE)
