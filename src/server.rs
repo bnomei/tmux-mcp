@@ -327,19 +327,18 @@ pub struct CapturePaneInput {
     /// Pane target id (`%N`).
     #[serde(rename = "paneId")]
     pub pane_id: String,
-    /// History line budget when start/end are omitted.
+    /// When both offsets are omitted, capture the visible screen plus up to
+    /// this many history lines (default 200). Ignored if either offset is set.
     pub lines: Option<u32>,
     /// Keep SGR/escape sequences when true.
     pub colors: Option<bool>,
-    /// Start line offset (tmux semantics: 0 is the first visible pane line;
-    /// negative values are lines in the history above the visible pane).
-    /// Prefer `lines` for "last N lines including the live screen".
+    /// Inclusive start row. Row 0 is the first visible row; negative rows
+    /// count back into history. Defaults to 0 when only `end` is set.
     pub start: Option<i32>,
-    /// End line offset (tmux semantics: 0 is the first visible pane line;
-    /// negative values are lines in the history above the visible pane).
-    /// `-1` is therefore the last HISTORY line, not the screen bottom: an
-    /// explicit negative `end` never includes the live screen. Omit `end`
-    /// to capture through the screen bottom.
+    /// Inclusive end row. Omit to capture through the screen bottom.
+    /// `-1` selects the last history row, or the first visible row if history
+    /// is empty. tmux clamps offsets to available rows and swaps reversed
+    /// bounds, so a negative `end` can still include visible rows.
     pub end: Option<i32>,
     /// Join soft-wrapped lines when true.
     pub join: Option<bool>,
