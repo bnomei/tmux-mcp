@@ -643,7 +643,7 @@ pub struct AppendBufferInput {
     pub socket: Option<String>,
 }
 
-/// `rename-buffer`: copy+delete rename (tmux has no atomic buffer rename).
+/// `rename-buffer`: move a paste buffer to a new name.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RenameBufferInput {
     /// Existing paste-buffer name.
@@ -1730,7 +1730,7 @@ impl TmuxMcpServer {
 
     #[tool(
         name = "rename-buffer",
-        description = "Rename a tmux buffer by copying to a new name and deleting the old buffer.",
+        description = "Rename a tmux paste buffer. Replaces any existing destination buffer. Renaming to the same name leaves the buffer unchanged.",
         annotations(destructive_hint = true)
     )]
     async fn rename_buffer(

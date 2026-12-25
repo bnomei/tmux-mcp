@@ -934,17 +934,59 @@ async fn test_workflow_buffer_roundtrip() {
     let saved = std::fs::read_to_string(&path).expect("read saved buffer");
     assert!(saved.contains(&buffer_value));
 
-    tmux::delete_buffer(&buffer_name, socket_opt)
+    tmux::rename_buffer(&buffer_name, &buffer_name, socket_opt)
+        .await
+        .expect("same-name rename");
+    tmux::set_buffer("renamed", "old content", socket_opt)
+        .await
+        .unwrap();
+    tmux::rename_buffer(&buffer_name, "renamed", socket_opt)
+        .await
+        .expect("rename buffer");
+    assert_eq!(
+        tmux::show_buffer(Some("renamed"), socket_opt)
+            .await
+            .unwrap(),
+        buffer_value
+    );
+    assert!(tmux::show_buffer(Some(&buffer_name), socket_opt)
+        .await
+        .is_err());
+    tmux::delete_buffer("renamed", socket_opt)
         .await
         .expect("delete buffer");
     let buffers = tmux::list_buffers(socket_opt)
         .await
         .expect("list buffers after delete");
-    assert!(!buffers.iter().any(|b| b.name == buffer_name));
+    assert!(!buffers.iter().any(|b| b.name == "renamed"));
 
     tmux::kill_session(&session.id, socket_opt)
         .await
         .expect("kill session");
+}
+
+#[tokio::test]
+async fn test_concurrent_buffer_appends_preserve_all_writes() {
+    if !should_run_integration_tests() {
+        return;
+    }
+
+    use tmux_mcp_rs::tmux;
+    let fixture = TmuxFixture::new();
+    let socket = Some(fixture.socket());
+    let name = " log";
+    tmux::set_buffer(name, "start:", socket).await.unwrap();
+    let (first, second) = tokio::join!(
+        tmux::append_buffer(name, "one", socket),
+        tmux::append_buffer(name, "two", socket),
+    );
+    first.unwrap();
+    second.unwrap();
+    let text = tmux::show_buffer(Some(name), socket).await.unwrap();
+    assert!(
+        matches!(text.as_str(), "start:onetwo" | "start:twoone"),
+        "{text:?}"
+    );
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Stdio;
@@ -41,6 +42,9 @@ const PARALLEL_BUFFER_THRESHOLD: usize = 10;
 const FUZZY_MAX_LINE_BYTES: usize = 4_096;
 
 static TMUX_SEMAPHORE: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(TMUX_MAX_CONCURRENCY));
+// Serialize read-modify-write appends without retaining a lock for every buffer ever seen.
+static APPEND_LOCKS: [tokio::sync::Mutex<()>; 64] =
+    [const { tokio::sync::Mutex::const_new(()) }; 64];
 
 #[derive(Clone)]
 struct BufferText {
@@ -807,7 +811,7 @@ pub async fn detach_client(client_tty: &str, socket: Option<&str>) -> Result<()>
 pub async fn list_buffers(socket: Option<&str>) -> Result<Vec<BufferInfo>> {
     let format = "#{buffer_name}\t#{buffer_size}\t#{buffer_created}";
     match execute_tmux_with_socket(&["list-buffers", "-F", format], socket).await {
-        Ok(output) => Ok(parse_buffers(output.trim())),
+        Ok(output) => Ok(parse_buffers(&output)),
         Err(Error::Tmux { ref message }) if message.contains("no buffers") => Ok(Vec::new()),
         Err(e) => Err(e),
     }
@@ -925,6 +929,11 @@ pub async fn set_buffer(name: &str, content: &str, socket: Option<&str>) -> Resu
 ///
 /// Large local buffers spill through a temp file; remote SSH always rewrites in memory.
 pub async fn append_buffer(name: &str, content: &str, socket: Option<&str>) -> Result<()> {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (resolve_socket(socket), name).hash(&mut hash);
+    let _guard = APPEND_LOCKS[hash.finish() as usize % APPEND_LOCKS.len()]
+        .lock()
+        .await;
     let buffers = list_buffers(socket).await?;
     let existing = buffers.iter().find(|b| b.name == name);
     if existing.is_none() {
@@ -956,12 +965,25 @@ pub async fn append_buffer(name: &str, content: &str, socket: Option<&str>) -> R
     }
 }
 
-/// Rename a paste buffer by copy+delete (tmux has no atomic rename for buffers).
+/// Rename in tmux, preserving replacement semantics on older servers.
 pub async fn rename_buffer(from: &str, to: &str, socket: Option<&str>) -> Result<()> {
+    if from == to {
+        if list_buffers(socket).await?.iter().any(|b| b.name == from) {
+            return Ok(());
+        }
+        return Err(Error::Tmux {
+            message: format!("no buffer {from}"),
+        });
+    }
+    match execute_tmux_with_socket(&["set-buffer", "-b", from, "-n", to], socket).await {
+        Ok(_) => return Ok(()),
+        // tmux 3.0 refuses to replace an existing destination with -n.
+        Err(Error::Tmux { message }) if message == format!("buffer {to} already exists") => {}
+        Err(e) => return Err(e),
+    }
     let bytes = show_buffer_bytes(Some(from), socket).await?;
     set_buffer_bytes(to, &bytes, socket).await?;
-    delete_buffer(from, socket).await?;
-    Ok(())
+    delete_buffer(from, socket).await
 }
 
 fn clamp_char_boundary(text: &str, idx: usize, forward: bool) -> usize {
