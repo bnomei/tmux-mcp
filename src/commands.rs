@@ -836,6 +836,7 @@ fn spawn_side_channel_watcher(
         let deadline = Duration::from_secs(tracking.tracking_deadline_seconds);
         let channel = tmux::wait_signal_name(&secret);
         let mut interrupted = false;
+        let mut pending_reply = None;
         let shell = initial.filter(|info| {
             info.pid.is_some()
                 && shell_type_for_pane_command(ShellType::Unknown, &info.current_command)
@@ -862,7 +863,12 @@ fn spawn_side_channel_watcher(
                 }
                 let current = tokio::select! {
                     biased;
-                    result = &mut wait => break Some(result),
+                    result = &mut wait => {
+                        // Keep this caller waiting like the requests still in the channel.
+                        // Dropping its reply now would expose Running during exit-code lookup.
+                        pending_reply = Some(reply);
+                        break Some(result);
+                    },
                     info = tmux::pane_info(&pane_id, socket.as_deref()) => info,
                 };
                 let result = match current {
@@ -1006,6 +1012,7 @@ fn spawn_side_channel_watcher(
                 false
             }
         };
+        drop(pending_reply);
         drop(requests);
         if !unconfirmed {
             spawn_advance_queue(
@@ -2012,6 +2019,41 @@ mod tests {
             "unexpected failure reason: {:?}",
             failed.reason
         );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_racing_completion_returns_a_snapshot_after_dispatch() {
+        let mut stub = TmuxStub::new();
+        let tracker = CommandTracker::new(ShellType::Bash);
+        let id = tracker
+            .execute_command("%1", "sleep 0.01", false, false, None, None)
+            .await
+            .unwrap();
+        // The stub signals immediately. If the foreground check wins instead,
+        // the watcher can acknowledge the interrupt while still running.
+        stub.set_var(
+            "TMUX_STUB_PANE_INFO_OUTPUT",
+            "%1\t@1\t%1\t1\tpane-one\t/tmp\tsleep\t80\t24\t1234\t0",
+        );
+        let (cancel, repeat, waiter) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                tracker.cancel_command(&id),
+                tracker.cancel_command(&id),
+                tracker.wait_for(&id, 5_000),
+            )
+        })
+        .await
+        .expect("completion must wake both cancellers and the waiter");
+        for result in [cancel, repeat] {
+            let snapshot = result.unwrap().unwrap();
+            assert!(matches!(
+                snapshot.status,
+                CommandStatus::Running | CommandStatus::Completed
+            ));
+        }
+        let (finished, timed_out) = waiter.unwrap().unwrap();
+        assert!(!timed_out);
+        assert_eq!(finished.status, CommandStatus::Completed);
     }
 
     #[tokio::test]
