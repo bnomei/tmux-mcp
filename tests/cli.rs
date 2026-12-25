@@ -41,6 +41,23 @@ fn run_with_stdin_closed(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+// r[verify tmux.config.startup]
+fn cli_reports_retired_settings_together() {
+    let mut file = NamedTempFile::new().unwrap();
+    write!(file, "[security]\nallow_raw_mode=false\n[tracking]\ncapture_backoff_factor=2\ncompleted_max_entries=90").unwrap();
+    let output = run_with_stdin_closed(&["--config", file.path().to_str().unwrap()]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for key in [
+        "allow_raw_mode",
+        "capture_backoff_factor",
+        "completed_max_entries",
+    ] {
+        assert!(stderr.contains(key), "{stderr}");
+    }
+}
+
+#[test]
 fn cli_rejects_missing_config() {
     let output = command()
         .args(["--config", "does-not-exist.toml"])

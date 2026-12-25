@@ -1,16 +1,15 @@
 [package]
 name = "tmux-mcp-rs"
-version = "0.8.0"
+version = "1.0.0"
 edition = "2021"
 description = "Tmux MCP server in Rust"
 readme = "README.md"
-homepage = "https://github.com/bnomei/tmux-mcp"
 documentation = "https://docs.rs/tmux-mcp-rs"
 license = "MIT"
 repository = "https://github.com/bnomei/tmux-mcp"
 keywords = ["tmux", "mcp", "cli", "automation", "agent"]
 categories = ["command-line-utilities", "development-tools"]
-rust-version = "1.70"
+rust-version = "1.89"
 
 [lib]
 name = "tmux_mcp_rs"
@@ -33,7 +32,9 @@ interactive = []
 special-keys = []
 
 [dependencies]
-rmcp = { version = "2.1.0", default-features = false, features = ["server", "transport-io", "macros", "base64"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["server", "transport-io", "macros", "base64", "skill-digest"] }
+serde_yaml_ng = "0.10"
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -41,7 +42,7 @@ schemars = "1.2"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
-toml = "0.9"
+toml = "1.2"
 regex = "1"
 once_cell = "1"
 tracing = "0.1"

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-25
+
+### Added
+- Per-request MCP Tasks for unfinished commands, version-matched Skills, a read-only `inspect-pane` App with text and JSON fallback, and the `session-handoff` prompt.
+- Session tree change notifications, argument completion and progress for buffer searches.
+- Opt-in Live mode for the inspector, with host themes, adaptive refresh, scroll following and pane replacement detection.
+
+### Changed
+- **Breaking upgrade from 0.8.0:** use MCP 2026-07-28 and command snapshots with `schemaVersion: 2`. `execute-command` waits 250 ms by default. Keep the `commandId` for `get-command-result` and `cancel-command`; omit `socket` on both. Replace command resource subscriptions with result reads or native task polling.
+- Decode whole lists as arrays, `socket-for-path` as a string and an absent `find-session` as JSON `null`. Check tool errors separately. Captures distinguish empty, truncated and unavailable text.
+- Replace `[tracking].completed_max_entries` with `max_entries` (all records, including live work). Keep at least five minutes of terminal history. `tracking_deadline_seconds` marks work overdue rather than ending tracking.
+- The library owns the stdio server and the CLI calls it. Source builds require Rust 1.89 or newer.
+- Shell detection defaults to `auto`. An explicit `--shell-type` or `[shell].type` now requires a matching live dialect. Remove the pin for mixed shells.
+
+### Removed
+- Remove `security.allow_raw_mode` and `tracking.capture_backoff_factor` from TOML. Do not send `rawMode`, `noEnter` or `commandFile` to `execute-command`. Use separately authorized interactive tools for terminal input.
+- Command result URIs and their subscriptions are no longer available. Drain jobs before restarting, replace locally installed guides with the matching copies, and use a fresh isolated pane after uncertain shutdown. To roll back, restore the 0.8.0 binary and its config without replaying work.
+
 ## [0.8.0] - 2026-12-25
 
 ### Changed

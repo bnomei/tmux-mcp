@@ -23,8 +23,9 @@ ARCHIVE_NAME="${BIN_NAME}-v${VERSION}-${TARGET}.tar.gz"
 
 tar -C "target/${TARGET}/release" -czf "${OUT_DIR}/${ARCHIVE_NAME}" "$BIN_NAME"
 
+cd "$OUT_DIR"
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum "${OUT_DIR}/${ARCHIVE_NAME}" > "${OUT_DIR}/${ARCHIVE_NAME}.sha256"
-elif command -v shasum >/dev/null 2>&1; then
-  shasum -a 256 "${OUT_DIR}/${ARCHIVE_NAME}" > "${OUT_DIR}/${ARCHIVE_NAME}.sha256"
+  sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256"
+else
+  shasum -a 256 "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256"
 fi

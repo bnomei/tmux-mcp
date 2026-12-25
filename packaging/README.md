@@ -6,7 +6,7 @@ GitHub Release assets are the source of truth for binary installers:
 - `docker run ghcr.io/bnomei/tmux-mcp:<version>` is built from `Dockerfile`, which downloads the musl Linux release asset for the target image architecture and runs on Alpine with `tmux` installed.
 - Homebrew formula metadata lives in the sibling `homebrew-tmux-mcp` repository and consumes the macOS/Linux `.tar.gz` assets plus published `.sha256` checksums.
 
-The npm publish job is skipped unless the release environment provides `NPM_TOKEN`.
+The release workflow tests the packed npm wrapper even without `NPM_TOKEN`. Only publication requires the token. Both guides are embedded in the binary; installers do not fetch Markdown separately.
 
 ## Release asset matrix
 
@@ -23,23 +23,26 @@ Default release workflow targets:
 Local packaging smoke:
 
 ```bash
-VERSION=0.8.0 TARGET=x86_64-unknown-linux-musl scripts/build-release.sh
-VERSION=0.8.0 TARGET=x86_64-unknown-linux-musl scripts/package-release.sh
-
-VERSION=0.8.0 TARGET=aarch64-unknown-linux-musl scripts/build-release.sh
-VERSION=0.8.0 TARGET=aarch64-unknown-linux-musl scripts/package-release.sh
+export VERSION=$(scripts/resolve-version.sh)
+export TARGET=x86_64-unknown-linux-musl  # or aarch64-unknown-linux-musl on arm64
+scripts/build-release.sh
+scripts/package-release.sh
+archive="tmux-mcp-rs-v${VERSION}-${TARGET}.tar.gz"
+(cd dist && shasum -a 256 -c "$archive.sha256")
+tar -xzf "dist/$archive" -C dist
+python3 scripts/smoke-release.py "$VERSION" "$PWD/dist/tmux-mcp-rs"
 ```
 
 Use `cross` for musl targets unless the matching musl C toolchain is installed on the host.
 
 ## npm wrapper
 
-Package directory: `npm/tmux-mcp-rs`
+Package directory: `npm/tmux-mcp-rs`. The wrapper supports Node.js 22 and newer. Release builds use Node.js 26 LTS and npm 12.
 
 ```bash
 # after a GitHub Release exists for this version
 cd npm/tmux-mcp-rs
-npm version 0.8.0 --no-git-tag-version --allow-same-version
+npm version 1.0.0 --no-git-tag-version --allow-same-version
 npm publish --access public
 ```
 
@@ -55,7 +58,7 @@ Override / debug env vars:
 
 ## Docker image
 
-The image downloads musl Linux release assets so the container does not need a Rust toolchain. Alpine provides **tmux 3.x** at runtime (required by the server).
+The image downloads musl Linux release assets so the container does not need a Rust toolchain. Alpine 3.25 provides **tmux 3.x** and Bash, the default tracked-command shell.
 
 Published tags (from the release workflow):
 
@@ -76,11 +79,11 @@ Build and smoke (after GitHub Release assets for that version exist):
 
 ```bash
 docker build \
-  --build-arg TMUX_MCP_RS_VERSION=0.8.0 \
-  -t tmux-mcp-rs:0.8.0 .
+  --build-arg TMUX_MCP_RS_VERSION=1.0.0 \
+  -t tmux-mcp-rs:1.0.0 .
 
-docker run --rm tmux-mcp-rs:0.8.0 --version
-docker run --rm tmux-mcp-rs:0.8.0 --help
+python3 scripts/smoke-release.py 1.0.0 docker run --rm -i tmux-mcp-rs:1.0.0
+docker run --rm tmux-mcp-rs:1.0.0 --help
 ```
 
 stdio MCP client (keep stdin attached; mount a workspace if agents need files):
@@ -89,7 +92,7 @@ stdio MCP client (keep stdin attached; mount a workspace if agents need files):
 docker run --rm -i \
   -v "$PWD:/workspace" \
   --name tmux-mcp \
-  ghcr.io/bnomei/tmux-mcp:0.8.0
+  ghcr.io/bnomei/tmux-mcp:1.0.0
 ```
 
 Attach from another terminal while that container is running:
@@ -123,7 +126,7 @@ tmux -S /tmp/tmux-mcp-agent.sock -f /dev/null new-session -d -s workspace
 docker run --rm -i \
   -v /tmp/tmux-mcp-agent.sock:/tmp/tmux-mcp-agent.sock \
   --user "$(id -u):$(id -g)" \
-  ghcr.io/bnomei/tmux-mcp:0.8.0 \
+  ghcr.io/bnomei/tmux-mcp:1.0.0 \
   --socket /tmp/tmux-mcp-agent.sock
 
 # host

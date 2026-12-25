@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 
-ARG TMUX_MCP_RS_VERSION=0.8.0
+ARG TMUX_MCP_RS_VERSION=1.0.0
 ARG TMUX_MCP_RS_REPOSITORY=bnomei/tmux-mcp
 
 # Fetch the prebuilt musl Linux release asset for the image architecture.
-FROM --platform=$BUILDPLATFORM alpine:3.22 AS fetch
+FROM --platform=$BUILDPLATFORM alpine:3.25.1 AS fetch
 ARG TMUX_MCP_RS_VERSION
 ARG TMUX_MCP_RS_REPOSITORY
 ARG TARGETARCH
@@ -32,13 +32,13 @@ RUN set -eux; \
 # Self-contained runtime: Alpine tmux 3.x + static musl binary.
 # Default model: sessions live inside the container (docker exec to attach).
 # Optional Linux host-socket mode still needs this client binary; see packaging/README.md.
-FROM alpine:3.22
+FROM alpine:3.25.1
 ARG TMUX_MCP_RS_VERSION
 
-RUN apk add --no-cache ca-certificates tmux \
+RUN apk add --no-cache bash ca-certificates tmux \
   && adduser -D -u 65532 -h /workspace nonroot
 
-ENV HOME=/workspace
+ENV HOME=/workspace SHELL=/bin/bash
 
 LABEL org.opencontainers.image.title="tmux-mcp-rs"
 LABEL org.opencontainers.image.description="Tmux MCP server in Rust"

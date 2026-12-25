@@ -246,10 +246,11 @@ function extractArchive(archivePath, destination, archiveExt) {
       "-ExecutionPolicy",
       "Bypass",
       "-Command",
-      "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
-      archivePath,
-      destination,
+      "Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $env:DESTINATION -Force -ErrorAction Stop",
     ],
-    { stdio: "ignore" },
+    {
+      stdio: "ignore",
+      env: { ...process.env, ARCHIVE: archivePath, DESTINATION: destination },
+    },
   );
 }

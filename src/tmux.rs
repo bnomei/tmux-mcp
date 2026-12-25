@@ -11,13 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::errors::{Error, Result};
@@ -26,9 +23,25 @@ use crate::types::{
     Session, Window, WindowInfo,
 };
 
-/// Cap concurrent local/SSH tmux spawns so multi-tool bursts do not fork-bomb.
-/// Long `wait-for` side-channel waits intentionally bypass this semaphore.
-const TMUX_MAX_CONCURRENCY: usize = 8;
+mod process;
+
+tokio::task_local! {
+    static SEARCH_PROGRESS: Arc<dyn Fn(u64) + Send + Sync>;
+}
+
+// r[impl tmux.buffer.search]
+/// Scope a nonblocking byte-count observer to one search, not the runtime thread.
+pub(crate) async fn with_search_progress<F: std::future::Future>(
+    callback: impl Fn(u64) + Send + Sync + 'static,
+    future: F,
+) -> F::Output {
+    callback(0);
+    let result = SEARCH_PROGRESS.scope(Arc::new(callback), future).await;
+    // Let a coalescing notification consumer observe even a single-buffer scan.
+    tokio::task::yield_now().await;
+    result
+}
+
 const DEFAULT_SHOW_MAX_BYTES: u64 = 65_536;
 const DEFAULT_SEARCH_CONTEXT_BYTES: u32 = 40;
 const DEFAULT_SEARCH_MAX_MATCHES: u32 = 50;
@@ -41,7 +54,6 @@ const PARALLEL_BUFFER_THRESHOLD: usize = 10;
 /// Fuzzy scoring skips individual lines larger than this to bound CPU.
 const FUZZY_MAX_LINE_BYTES: usize = 4_096;
 
-static TMUX_SEMAPHORE: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(TMUX_MAX_CONCURRENCY));
 // Serialize read-modify-write appends without retaining a lock for every buffer ever seen.
 static APPEND_LOCKS: [tokio::sync::Mutex<()>; 64] =
     [const { tokio::sync::Mutex::const_new(()) }; 64];
@@ -163,11 +175,33 @@ pub fn default_socket_path() -> Option<String> {
     None
 }
 
+struct ProcessDefaults {
+    socket: Option<String>,
+    ssh: Option<Vec<String>>,
+}
+
+static PROCESS_DEFAULTS: OnceLock<ProcessDefaults> = OnceLock::new();
+
+/// Pin the effective socket and parsed SSH arguments after applying CLI overrides.
+/// The first successful call wins for the life of the process. Embedders that
+/// omit this call continue to resolve the environment on each operation.
+pub fn freeze_process_defaults() -> Result<()> {
+    let defaults = ProcessDefaults {
+        socket: resolve_socket(None),
+        ssh: get_ssh_args()?,
+    };
+    PROCESS_DEFAULTS.get_or_init(|| defaults);
+    Ok(())
+}
+
 /// Resolve the effective tmux socket path from an override, environment variable,
 /// or tmux's default socket path.
 pub fn resolve_socket(socket: Option<&str>) -> Option<String> {
     if let Some(socket) = socket.filter(|socket| !socket.is_empty()) {
         return Some(socket.to_string());
+    }
+    if let Some(defaults) = PROCESS_DEFAULTS.get() {
+        return defaults.socket.clone();
     }
     match std::env::var("TMUX_MCP_SOCKET") {
         Ok(socket) if !socket.is_empty() => Some(socket),
@@ -200,6 +234,9 @@ pub fn parse_ssh_args(value: &str) -> Result<Option<Vec<String>>> {
 
 /// Get SSH arguments for tmux commands.
 fn get_ssh_args() -> Result<Option<Vec<String>>> {
+    if let Some(defaults) = PROCESS_DEFAULTS.get() {
+        return Ok(defaults.ssh.clone());
+    }
     match std::env::var("TMUX_MCP_SSH") {
         Ok(value) => parse_ssh_args(&value),
         Err(_) => Ok(None),
@@ -256,7 +293,7 @@ fn build_remote_command(program: &str, args: &[&str]) -> String {
 fn build_tmux_command(args: &[&str], socket: Option<&str>) -> Result<Command> {
     let socket_args = get_socket_args(socket);
 
-    let mut command = if let Some(mut ssh_args) = get_ssh_args()? {
+    let command = if let Some(mut ssh_args) = get_ssh_args()? {
         ssh_args.push(build_remote_tmux_command(&socket_args, args));
         let mut cmd = Command::new("ssh");
         cmd.args(&ssh_args);
@@ -266,8 +303,6 @@ fn build_tmux_command(args: &[&str], socket: Option<&str>) -> Result<Command> {
         cmd.args(socket_args).args(args);
         cmd
     };
-    // Only explicit uploads may read stdin. Never inherit the MCP transport.
-    command.kill_on_drop(true).stdin(Stdio::null());
     Ok(command)
 }
 
@@ -277,49 +312,7 @@ async fn run_tmux_with_socket(
     socket: Option<&str>,
     stdin: Option<&[u8]>,
 ) -> Result<std::process::Output> {
-    let _permit = TMUX_SEMAPHORE.acquire().await.map_err(|e| Error::Tmux {
-        message: format!("tmux semaphore closed: {e}"),
-    })?;
-
-    let mut command = build_tmux_command(args, socket)?;
-
-    let output = if let Some(input) = stdin {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Error::Tmux {
-                message: format!("failed to spawn tmux: {e}"),
-            })?;
-        // SSH can fill stderr before reading the payload. Drain both output
-        // pipes during the write and send EOF as soon as the write completes.
-        let mut pipe = child.stdin.take().expect("piped stdin");
-        let (written, output) = tokio::join!(
-            async move { pipe.write_all(input).await },
-            child.wait_with_output()
-        );
-        let output = output.map_err(|e| Error::Tmux {
-            message: format!("failed to wait for tmux: {e}"),
-        })?;
-        if output.status.success() {
-            written.map_err(|e| Error::Tmux {
-                message: format!("failed to write tmux stdin: {e}"),
-            })?;
-        }
-        output
-    } else {
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| Error::Tmux {
-                message: format!("failed to spawn tmux: {e}"),
-            })?
-    };
-
-    Ok(output)
+    process::run(build_tmux_command(args, socket)?, stdin, None).await
 }
 
 /// Collect successful tmux stdout bytes; fall back to stderr when stdout is empty.
@@ -355,67 +348,11 @@ async fn execute_tmux_with_socket_to_file(
     socket: Option<&str>,
     path: &Path,
 ) -> Result<()> {
-    let _permit = TMUX_SEMAPHORE.acquire().await.map_err(|e| Error::Tmux {
-        message: format!("tmux semaphore closed: {e}"),
-    })?;
-
-    let mut command = build_tmux_command(args, socket)?;
-
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Tmux {
-            message: format!("failed to spawn tmux: {e}"),
-        })?;
-
-    let stdout = child.stdout.take().ok_or_else(|| Error::Tmux {
-        message: "failed to capture tmux stdout".to_string(),
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| Error::Tmux {
-        message: "failed to capture tmux stderr".to_string(),
-    })?;
-
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .map_err(|e| Error::Tmux {
-            message: format!("failed to create temp buffer file: {e}"),
-        })?;
-
-    let stdout_task = tokio::spawn(async move {
-        tokio::io::copy(&mut tokio::io::BufReader::new(stdout), &mut file).await
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut reader = tokio::io::BufReader::new(stderr);
-        reader.read_to_end(&mut buf).await?;
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    });
-
-    let status = child.wait().await.map_err(|e| Error::Tmux {
-        message: format!("failed to wait for tmux: {e}"),
-    })?;
-
-    let stdout_result = stdout_task.await.map_err(|e| Error::Tmux {
-        message: format!("failed to drain tmux stdout: {e}"),
-    })?;
-    stdout_result.map_err(|e| Error::Tmux {
-        message: format!("failed to write temp buffer file: {e}"),
-    })?;
-
-    let stderr_bytes = stderr_task
-        .await
-        .map_err(|e| Error::Tmux {
-            message: format!("failed to drain tmux stderr: {e}"),
-        })?
-        .map_err(|e| Error::Tmux {
-            message: format!("failed to read tmux stderr: {e}"),
-        })?;
-
-    if status.success() {
+    let output = process::run(build_tmux_command(args, socket)?, None, Some(path)).await?;
+    if output.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(Error::Tmux { message: stderr })
     }
 }
@@ -440,15 +377,7 @@ pub async fn canonicalize_remote_path(path: &str) -> Result<String> {
     })?;
     ssh_args.push(build_remote_command("realpath", &["--", path]));
 
-    let output = Command::new("ssh")
-        .args(&ssh_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| Error::Tmux {
-            message: format!("failed to spawn ssh for remote path validation: {e}"),
-        })?;
+    let output = process::ssh(ssh_args).await?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -470,17 +399,7 @@ async fn remote_path_test(flag: &str, path: &str) -> Result<bool> {
     })?;
     ssh_args.push(build_remote_command("test", &[flag, path]));
 
-    let output = Command::new("ssh")
-        .args(&ssh_args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| Error::Tmux {
-            message: format!("failed to spawn ssh for remote path validation: {e}"),
-        })?;
+    let output = process::ssh(ssh_args).await?;
 
     match output.status.code() {
         Some(0) => Ok(true),
@@ -501,15 +420,7 @@ pub async fn create_remote_dir(path: &str) -> Result<()> {
     })?;
     ssh_args.push(build_remote_command("mkdir", &["-p", "--", path]));
 
-    let output = Command::new("ssh")
-        .args(&ssh_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| Error::Tmux {
-            message: format!("failed to spawn ssh for remote directory creation: {e}"),
-        })?;
+    let output = process::ssh(ssh_args).await?;
 
     if output.status.success() {
         Ok(())
@@ -1604,24 +1515,35 @@ fn search_texts(
         similarity_threshold,
     };
 
+    // Rayon workers do not inherit Tokio task locals. Serialize only the
+    // progress notifications so out-of-order finishes cannot regress a token.
+    let progress = SEARCH_PROGRESS.try_with(Arc::clone).ok();
+    let scanned = Mutex::new(0_u64);
+    let scan = |plan: &BufferScanPlan| {
+        let result = execute_scan_plan(plan, &execution, max_matches);
+        if let Some(report) = &progress {
+            // Exclude literal lookahead, but count full regex/fuzzy rescans.
+            let bytes = plan.range.eligible_end - plan.range.search_start;
+            if bytes != 0 {
+                let mut total = scanned.lock().expect("progress observer panicked");
+                *total = total.saturating_add(bytes as u64);
+                report(*total);
+            }
+        }
+        result
+    };
     let scan_results: Vec<BufferScanResult> = if use_parallel {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
-            scan_plans
-                .par_iter()
-                .map(|plan| execute_scan_plan(plan, &execution, max_matches))
-                .collect()
+            scan_plans.par_iter().map(scan).collect()
         }
         #[cfg(not(feature = "rayon"))]
         {
             Vec::new()
         }
     } else {
-        scan_plans
-            .iter()
-            .map(|plan| execute_scan_plan(plan, &execution, max_matches))
-            .collect()
+        scan_plans.iter().map(scan).collect()
     };
 
     if mode == SearchMode::Regex {
@@ -2213,7 +2135,11 @@ pub async fn subsearch_buffer(
         resume_from_offset,
     };
 
-    subsearch_text_view(&window, anchor_offset, anchor_len, query, mode, options)
+    let result = subsearch_text_view(&window, anchor_offset, anchor_len, query, mode, options)?;
+    if result.bytes_scanned_total != 0 {
+        let _ = SEARCH_PROGRESS.try_with(|report| report(result.bytes_scanned_total));
+    }
+    Ok(result)
 }
 
 /// Fetch pane cwd/command/size/pid via `display-message` (used for targeting and shell detection).
@@ -2447,17 +2373,15 @@ pub fn wait_signal_name(secret: &str) -> String {
 ///
 /// Does **not** use the global tmux semaphore so long waits do not stall other ops.
 pub async fn wait_for_signal(channel: &str, socket: Option<&str>) -> Result<()> {
-    let mut command = build_tmux_command(&["wait-for", channel], socket)?;
-    let output = command.output().await.map_err(|e| Error::Tmux {
-        message: format!("failed to run tmux wait-for: {e}"),
-    })?;
+    let command = build_tmux_command(&["wait-for", channel], socket)?;
+    let output = process::wait_for_signal(command).await?;
     if output.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(Error::Tmux {
             message: if stderr.is_empty() {
-                format!("tmux wait-for failed for channel {channel}")
+                "tmux wait-for failed".to_string()
             } else {
                 stderr
             },
@@ -2523,6 +2447,19 @@ pub async fn send_keys(
     literal: bool,
     socket: Option<&str>,
 ) -> Result<()> {
+    send_keys_checked(pane_id, keys, literal, socket, || {
+        std::future::ready(Ok(()))
+    })
+    .await
+}
+
+pub(crate) async fn send_keys_checked<F: std::future::Future<Output = Result<()>>>(
+    pane_id: &str,
+    keys: &str,
+    literal: bool,
+    socket: Option<&str>,
+    check: impl Fn() -> F,
+) -> Result<()> {
     if literal {
         let mut remaining = keys;
         while !remaining.is_empty() {
@@ -2536,11 +2473,13 @@ pub async fn send_keys(
                 end -= 1;
             }
             let chunk = metadata_arg(&remaining[..end], false);
+            check().await?;
             execute_tmux_with_socket(&["send-keys", "-t", pane_id, "-l", "--", &chunk], socket)
                 .await?;
             remaining = &remaining[end..];
         }
     } else {
+        check().await?;
         execute_tmux_with_socket(&["send-keys", "-t", pane_id, "--", keys], socket).await?;
     }
     Ok(())
@@ -2575,10 +2514,20 @@ const MAX_HEX_TOKENS_PER_CALL: usize = 1000;
 /// Send raw bytes to a pane via tmux `send-keys -H`.
 pub async fn send_keys_hex(pane_id: &str, hex: &str, socket: Option<&str>) -> Result<()> {
     let tokens = parse_hex_tokens(hex)?;
+    send_hex_checked(pane_id, &tokens, socket, || std::future::ready(Ok(()))).await
+}
+
+pub(crate) async fn send_hex_checked<F: std::future::Future<Output = Result<()>>>(
+    pane_id: &str,
+    tokens: &[String],
+    socket: Option<&str>,
+    check: impl Fn() -> F,
+) -> Result<()> {
     for chunk in tokens.chunks(MAX_HEX_TOKENS_PER_CALL) {
         let mut args: Vec<&str> = Vec::with_capacity(4 + chunk.len());
         args.extend(["send-keys", "-t", pane_id, "-H"]);
         args.extend(chunk.iter().map(String::as_str));
+        check().await?;
         execute_tmux_with_socket(&args, socket).await?;
     }
     Ok(())
@@ -2591,24 +2540,37 @@ const MAX_LITERAL_CHUNK_BYTES: usize = 4000;
 ///
 /// Cleans up the staging buffer if paste fails after set-buffer succeeds.
 pub async fn paste_text(pane_id: &str, content: &str, socket: Option<&str>) -> Result<()> {
+    paste_text_checked(pane_id, content, socket, std::future::ready(Ok(()))).await
+}
+
+pub(crate) async fn paste_text_checked(
+    pane_id: &str,
+    content: &str,
+    socket: Option<&str>,
+    check: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
     // tmux does not create a buffer when load-buffer receives zero bytes.
     if content.is_empty() {
         return Ok(());
     }
     let buffer_name = format!("__tmux_mcp_paste_{}", Uuid::new_v4());
     set_buffer(&buffer_name, content, socket).await?;
-    let result = execute_tmux_with_socket(
-        &[
-            "paste-buffer",
-            "-p",
-            "-d",
-            "-b",
-            &buffer_name,
-            "-t",
-            pane_id,
-        ],
-        socket,
-    )
+    let result = async {
+        check.await?;
+        execute_tmux_with_socket(
+            &[
+                "paste-buffer",
+                "-p",
+                "-d",
+                "-b",
+                &buffer_name,
+                "-t",
+                pane_id,
+            ],
+            socket,
+        )
+        .await
+    }
     .await;
 
     match result {
@@ -2834,6 +2796,36 @@ mod tests {
     use rstest::rstest;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_freeze_process_defaults_is_opt_in() {
+        // The one-way startup switch must not affect other tests in this binary.
+        const CHILD: &str = "TMUX_MCP_TEST_FREEZE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tmux::tests::test_freeze_process_defaults_is_opt_in",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut stub = TmuxStub::new();
+        stub.set_var("TMUX_MCP_SSH", "'invalid");
+        assert!(freeze_process_defaults().is_err());
+        stub.set_var("TMUX_MCP_SOCKET", "/first");
+        stub.set_var("TMUX_MCP_SSH", "-p 22 first");
+        freeze_process_defaults().unwrap();
+        stub.set_var("TMUX_MCP_SOCKET", "/second");
+        stub.set_var("TMUX_MCP_SSH", "second");
+        freeze_process_defaults().unwrap();
+        assert_eq!(resolve_socket(None).as_deref(), Some("/first"));
+        assert_eq!(resolve_socket(Some("/other")).as_deref(), Some("/other"));
+        assert_eq!(get_ssh_args().unwrap().unwrap(), ["-p", "22", "first"]);
+    }
 
     #[rstest]
     #[case(
@@ -3701,6 +3693,35 @@ mod tests {
         assert_eq!(result.matches.len(), 2);
         assert_eq!(result.matches[0].offset_bytes, 6);
         assert!(result.matches[0].snippet.contains("beta"));
+    }
+
+    // r[verify tmux.buffer.search]
+    #[tokio::test]
+    async fn test_search_progress_counts_only_scanned_bytes() {
+        let mut stub = TmuxStub::new();
+        stub.set_var("TMUX_STUB_LIST_BUFFERS", "a\t8\t0\nb\t8\t0");
+        stub.set_var("TMUX_STUB_SHOW_BUFFER", "ab你好");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let search = search_buffers(
+            None,
+            "你好",
+            SearchMode::Literal,
+            None,
+            None,
+            Some(6),
+            false,
+            false,
+            None,
+            Some(BTreeMap::from([("b".into(), 2)])),
+            1,
+            None,
+        );
+        let result = with_search_progress(move |bytes| tx.send(bytes).unwrap(), search)
+            .await
+            .unwrap();
+        assert_eq!(result.bytes_scanned_total, 11);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 5, 11]);
+        assert!(SEARCH_PROGRESS.try_with(|_| ()).is_err());
     }
 
     #[tokio::test]

@@ -51,6 +51,18 @@ case "$cmd" in
     printf '%b' "${TMUX_STUB_LIST_WINDOWS:-@1\tfirst\t1\n@2\tsecond\t0}"
     ;;
   list-panes)
+    case "$*" in
+      *'#{start_time}'*)
+        rows="${TMUX_STUB_TRACKER_PANES:-1000\t123456\t1234\t%1\t0\t0\t%1\tbash\talpha\t@1}"
+        if [ -n "${TMUX_STUB_INVENTORY_COUNT:-}" ]; then
+          count=$(cat "$TMUX_STUB_INVENTORY_COUNT")
+          count=$((count+1))
+          printf '%s' "$count" > "$TMUX_STUB_INVENTORY_COUNT"
+          if [ "$count" = "$TMUX_STUB_CHANGE_AT" ]; then rows="$TMUX_STUB_CHANGED_PANES"; fi
+        fi
+        printf '%b\n' "$rows" | awk -F '\t' 'NF == 9 { $0 = $0 "\t@1" } { print }'
+        exit 0 ;;
+    esac
     printf '%b' "${TMUX_STUB_LIST_PANES:-%1\tpane-one\t1\n%2\tpane-two\t0}"
     ;;
   list-clients)

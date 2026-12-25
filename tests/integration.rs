@@ -1,14 +1,15 @@
 //! Integration tests for tmux-mcp-rs.
 //!
-//! These tests require tmux installed; they create an isolated server via a temp socket.
-//! Run with: TMUX_MCP_INTEGRATION=1 cargo test --test integration
+//! These tests require tmux, Bash, Zsh and Fish; they create an isolated server via a temp socket.
+//! Run with: TMUX_MCP_INTEGRATION=1 cargo test --locked --test integration
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use tmux_mcp_rs::types::CommandStatus;
+use tmux_mcp_rs::commands::{CommandId, CommandSpec, CommandTracker, TrackingConfig};
+use tmux_mcp_rs::types::{CommandStatus, ShellType};
 
 /// Unique counter for test session names to avoid collisions.
 static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -129,23 +130,18 @@ async fn wait_for_pane_output(
     }
 }
 
-// The side channel commits exit status before the final pane capture arrives.
-async fn completed_output(tracker: &tmux_mcp_rs::commands::CommandTracker, id: &str) -> String {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let cmd = tracker.get_command(id).await.expect("tracked command");
-            if cmd.status.is_terminal() {
-                assert_eq!(cmd.status, CommandStatus::Completed);
-                assert_eq!(cmd.exit_code, Some(0));
-                if !cmd.output_truncated {
-                    return cmd.output.expect("captured output");
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for command completion and output")
+async fn completed_output(tracker: &CommandTracker, id: CommandId) -> String {
+    let result = tracker
+        .wait(id, Duration::from_secs(5))
+        .await
+        .expect("wait");
+    let cmd = result.snapshot;
+    assert!(!result.wait_timed_out, "{cmd:?}");
+    assert_eq!(cmd.command_id, id);
+    assert_eq!(cmd.status, CommandStatus::Completed, "{cmd:?}");
+    assert_eq!(cmd.exit_code, Some(0));
+    assert!(!cmd.output_truncated, "{cmd:?}");
+    cmd.output.expect("captured output")
 }
 
 #[tokio::test]
@@ -423,8 +419,28 @@ async fn test_paste_text_holds_newlines_with_bracketed_paste() {
         .expect("kill session");
 }
 
+#[rstest::rstest]
+#[case::bash(
+    ShellType::Bash,
+    "PROMPT_COMMAND='printf PROMPT_%s BASH'",
+    "PROMPT_BASH"
+)]
+#[case::zsh(
+    ShellType::Zsh,
+    "hook() { printf 'PROMPT_%s\\n' ZSH; }; precmd_functions=(hook)",
+    "PROMPT_ZSH"
+)]
+#[case::fish(
+    ShellType::Fish,
+    "function fish_prompt; printf PROMPT_%s FISH; end",
+    "PROMPT_FISH"
+)]
 #[tokio::test]
-async fn test_execute_command_tracking() {
+async fn test_command_tracking(
+    #[case] shell: ShellType,
+    #[case] setup: &str,
+    #[case] prompt: &str,
+) {
     if !should_run_integration_tests() {
         return;
     }
@@ -433,11 +449,10 @@ async fn test_execute_command_tracking() {
     let session_name = unique_session_name("cmd-test");
     fixture.track_session(&session_name);
 
-    use tmux_mcp_rs::{commands::CommandTracker, tmux, types::ShellType};
+    use tmux_mcp_rs::tmux;
 
     let socket = fixture.socket();
     let socket_opt = Some(socket);
-    let socket_owned = Some(socket.to_string());
 
     let session = tmux::create_session(&session_name, socket_opt)
         .await
@@ -450,23 +465,46 @@ async fn test_execute_command_tracking() {
         .expect("list panes");
     let pane_id = &panes[0].id;
 
-    let tracker = CommandTracker::new(ShellType::Bash);
-
+    match shell {
+        ShellType::Bash => (),
+        ShellType::Zsh => send_line(pane_id, "exec zsh -f", socket_opt).await,
+        ShellType::Fish => send_line(pane_id, "exec fish --no-config", socket_opt).await,
+        ShellType::Unknown => unreachable!(),
+    }
+    send_line(pane_id, setup, socket_opt).await;
+    wait_for_pane_output(pane_id, prompt, Duration::from_secs(5), socket).await;
+    let tracker = CommandTracker::new(shell);
     let cmd_id = tracker
-        .execute_command(
-            pane_id,
-            "echo 'hello-integration-test'",
-            false,
-            false,
-            None,
-            socket_owned.clone(),
-        )
+        .submit(CommandSpec::new(pane_id, "printf 'hello-%s\\n' integration-test").socket(socket))
         .await
         .expect("execute command");
 
-    assert!(completed_output(&tracker, &cmd_id)
+    // r[verify tmux.command.capture]
+    let output = completed_output(&tracker, cmd_id).await;
+    assert_eq!(output, "hello-integration-test");
+    let failed = tracker
+        .submit(CommandSpec::new(pane_id, "echo success; sh -c 'exit 17'").socket(socket))
         .await
-        .contains("hello-integration-test"));
+        .expect("submit nonzero command");
+    let result = tracker.wait(failed, Duration::from_secs(5)).await.unwrap();
+    // r[verify tmux.command.snapshot]
+    assert!(!result.wait_timed_out);
+    assert_eq!(result.snapshot.pane_id, *pane_id);
+    assert_eq!(result.snapshot.status, CommandStatus::Failed);
+    assert_eq!(result.snapshot.exit_code, Some(17));
+    assert_eq!(result.snapshot.output.as_deref(), Some("success"));
+    assert_eq!(tracker.snapshot(cmd_id).await.unwrap().output, Some(output));
+    tracker.shutdown().await;
+
+    // The shell's own prompt must still run after the tracker has gone away.
+    send_line(pane_id, "printf 'AFTER_%s\\n' TRACKING", socket_opt).await;
+    wait_for_pane_output(
+        pane_id,
+        &format!("AFTER_TRACKING\n{prompt}"),
+        Duration::from_secs(5),
+        socket,
+    )
+    .await;
 
     tmux::kill_session(&session.id, socket_opt)
         .await
@@ -481,7 +519,7 @@ async fn test_execute_command_tracking() {
     "sh -c 'trap \"\" INT; exec sleep 1'; read -r -t 1 response; test -z \"$response\"",
     CommandStatus::Completed
 )]
-#[case("sh -c 'trap \"\" INT; exec sleep 300'", CommandStatus::TrackingError)]
+#[case("sh -c 'trap \"\" INT; exec sleep 300'", CommandStatus::Running)]
 #[tokio::test]
 async fn test_cancel_command_interrupts_running(
     #[case] command: &str,
@@ -495,11 +533,10 @@ async fn test_cancel_command_interrupts_running(
     let session_name = unique_session_name("cancel-test");
     fixture.track_session(&session_name);
 
-    use tmux_mcp_rs::{commands::CommandTracker, tmux, types::ShellType};
+    use tmux_mcp_rs::tmux;
 
     let socket = fixture.socket();
     let socket_opt = Some(socket);
-    let socket_owned = Some(socket.to_string());
 
     let session = tmux::create_session(&session_name, socket_opt)
         .await
@@ -523,35 +560,25 @@ async fn test_cancel_command_interrupts_running(
 
     let tracker = CommandTracker::with_tracking(
         ShellType::Bash,
-        tmux_mcp_rs::commands::TrackingConfig {
-            tracking_deadline_seconds: if expected == CommandStatus::TrackingError {
-                2
-            } else {
-                10
-            },
+        TrackingConfig {
+            tracking_deadline_seconds: 1,
             ..Default::default()
         },
     );
     let cmd_id = tracker
-        .execute_command(pane_id, command, false, false, None, socket_owned.clone())
+        .submit(CommandSpec::new(pane_id, command).socket(socket))
         .await
         .expect("execute command");
 
     let follow_up = tracker
-        .execute_command(
-            pane_id,
-            "echo after-cancel",
-            false,
-            false,
-            None,
-            socket_owned.clone(),
-        )
+        .submit(CommandSpec::new(pane_id, "echo after-cancel").socket(socket))
         .await
         .expect("queue follow-up");
-    assert_eq!(
-        tracker.get_command(&follow_up).await.unwrap().status,
-        CommandStatus::Queued
-    );
+    // r[verify tmux.command.admission]
+    assert_ne!(cmd_id, follow_up);
+    let queued = tracker.snapshot(follow_up).await.unwrap();
+    assert_eq!(queued.status, CommandStatus::Queued);
+    assert_eq!(queued.exit_code, None);
 
     // The typed command can appear in scrollback before the job starts.
     let start = std::time::Instant::now();
@@ -567,66 +594,85 @@ async fn test_cancel_command_interrupts_running(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let outcome = tracker
-        .cancel_command(&cmd_id)
-        .await
-        .expect("cancel command")
-        .expect("command known");
+    // r[verify tmux.command.cancel]
+    let outcome = tracker.cancel(cmd_id).await.expect("cancel command");
     assert_eq!(outcome.status, CommandStatus::Running);
     assert!(outcome.exit_code.is_none());
     if expected != CommandStatus::Cancelled {
         // A job ignoring Ctrl-C must keep its slot, including on a retry.
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        assert_eq!(
-            tracker
-                .cancel_command(&cmd_id)
+        assert_eq!(outcome.phase, Some("interrupt_pending"));
+        // r[verify tmux.command.wait]
+        let short = tracker
+            .wait(cmd_id, Duration::from_millis(350))
+            .await
+            .unwrap();
+        assert!(short.wait_timed_out);
+        assert_eq!(short.snapshot.status, CommandStatus::Running);
+        assert!(
+            !tracker
+                .wait(cmd_id, Duration::ZERO)
                 .await
                 .unwrap()
-                .unwrap()
-                .status,
-            CommandStatus::Running
+                .wait_timed_out
         );
         assert_eq!(
-            tracker.get_command(&follow_up).await.unwrap().status,
+            tracker.cancel(cmd_id).await.unwrap().phase,
+            Some("interrupt_pending")
+        );
+        assert_eq!(
+            tracker.snapshot(follow_up).await.unwrap().status,
             CommandStatus::Queued
         );
     }
 
     // Interactive bash can skip the epilogue entirely on Ctrl-C.
-    let (cmd, timed_out) = tracker
-        .wait_for(&cmd_id, 10_000)
+    let budget = if expected == CommandStatus::Running {
+        2
+    } else {
+        10
+    };
+    let result = tracker
+        .wait(cmd_id, Duration::from_secs(budget))
         .await
-        .expect("wait")
-        .expect("found");
-    assert!(!timed_out);
+        .expect("wait");
+    let cmd = result.snapshot;
     assert_eq!(cmd.status, expected, "{:?}", cmd.reason);
-    if expected == CommandStatus::Completed {
-        assert_eq!(cmd.exit_code, Some(0));
-    } else if expected == CommandStatus::Cancelled {
-        assert_eq!(cmd.exit_code, Some(130));
-    }
-
-    // Only dispatch the queued work if the foreground job relinquished the pane.
-    let (cmd, timed_out) = tracker
-        .wait_for(&follow_up, 15_000)
-        .await
-        .expect("wait follow-up")
-        .expect("found");
-    assert!(!timed_out);
-    if expected == CommandStatus::TrackingError {
+    if expected == CommandStatus::Running {
+        // r[verify tmux.command.uncertainty]
+        assert!(result.wait_timed_out && cmd.overdue);
+        assert_eq!(cmd.exit_code, None);
+        let queued = tracker.snapshot(follow_up).await.unwrap();
+        assert_eq!(queued.status, CommandStatus::Queued);
+        assert!(!queued.overdue);
         let fresh = tracker
-            .execute_command(
-                pane_id,
-                "echo fresh-check",
-                false,
-                false,
-                None,
-                socket_owned,
-            )
-            .await;
-        assert!(
-            fresh.is_err(),
-            "accepted new work on a busy pane: {fresh:?}"
+            .submit(CommandSpec::new(pane_id, "echo fresh-check").socket(socket))
+            .await
+            .unwrap();
+        assert_eq!(
+            tracker.snapshot(fresh).await.unwrap().status,
+            CommandStatus::Queued
+        );
+        let withdrawn = tracker.cancel(fresh).await.unwrap();
+        assert_eq!(withdrawn.status, CommandStatus::Cancelled);
+        assert_eq!(withdrawn.exit_code, None);
+
+        // r[verify tmux.command.retention]
+        tracker.shutdown().await;
+        for (id, reason) in [(cmd_id, "outcome_unknown"), (follow_up, "not_sent")] {
+            let stopped = tracker.snapshot(id).await.unwrap();
+            assert_eq!(stopped.status, CommandStatus::TrackingError);
+            assert_eq!(stopped.reason.as_deref(), Some(reason));
+        }
+        assert!(tracker
+            .submit(CommandSpec::new(pane_id, "echo fresh-check").socket(socket))
+            .await
+            .is_err());
+        assert_eq!(
+            tmux::pane_info(pane_id, socket_opt)
+                .await
+                .unwrap()
+                .current_command,
+            "sleep"
         );
         let pane = tmux::capture_pane(pane_id, None, false, None, None, false, socket_opt)
             .await
@@ -635,18 +681,19 @@ async fn test_cancel_command_interrupts_running(
             !pane.contains("after-cancel") && !pane.contains("fresh-check"),
             "follow-up reached the busy pane: {pane}"
         );
+    } else {
+        assert!(!result.wait_timed_out);
+        assert_eq!(
+            cmd.exit_code,
+            Some(if expected == CommandStatus::Cancelled {
+                130
+            } else {
+                0
+            })
+        );
+        assert_eq!(completed_output(&tracker, follow_up).await, "after-cancel");
+        tracker.shutdown().await;
     }
-    assert_eq!(
-        cmd.status,
-        if expected == CommandStatus::TrackingError {
-            CommandStatus::TrackingError
-        } else {
-            CommandStatus::Completed
-        },
-        "follow-up failed: reason={:?} exit_code={:?}",
-        cmd.reason,
-        cmd.exit_code
-    );
 
     tmux::kill_session(&session.id, socket_opt)
         .await
@@ -1007,11 +1054,10 @@ async fn test_workflow_agent_orchestration() {
     let session_name = unique_session_name("workflow-agent");
     fixture.track_session(&session_name);
 
-    use tmux_mcp_rs::{commands::CommandTracker, tmux, types::ShellType};
+    use tmux_mcp_rs::tmux;
 
     let socket = fixture.socket();
     let socket_opt = Some(socket);
-    let socket_owned = Some(socket.to_string());
 
     let session = tmux::create_session(&session_name, socket_opt)
         .await
@@ -1064,25 +1110,11 @@ async fn test_workflow_agent_orchestration() {
         format!("sh -c 'printf \"test-start\\n\"; sleep 0.1; printf \"{tests_token}\\n\"'");
 
     let server_cmd_id = tracker
-        .execute_command(
-            &server_pane,
-            &server_cmd,
-            false,
-            false,
-            None,
-            socket_owned.clone(),
-        )
+        .submit(CommandSpec::new(&server_pane, server_cmd).socket(socket))
         .await
         .expect("execute server command");
     let tests_cmd_id = tracker
-        .execute_command(
-            &runner_pane,
-            &tests_cmd,
-            false,
-            false,
-            None,
-            socket_owned.clone(),
-        )
+        .submit(CommandSpec::new(&runner_pane, tests_cmd).socket(socket))
         .await
         .expect("execute tests command");
 
@@ -1098,12 +1130,15 @@ async fn test_workflow_agent_orchestration() {
     let _ = wait_for_pane_output(&runner_pane, &tests_token, Duration::from_secs(3), socket).await;
     let _ = wait_for_pane_output(&logs_pane, &logs_token, Duration::from_secs(3), socket).await;
 
-    assert!(completed_output(&tracker, &server_cmd_id)
-        .await
-        .contains(&server_token));
-    assert!(completed_output(&tracker, &tests_cmd_id)
-        .await
-        .contains(&tests_token));
+    assert_eq!(
+        completed_output(&tracker, server_cmd_id).await,
+        format!("srv-start\n{server_token}")
+    );
+    assert_eq!(
+        completed_output(&tracker, tests_cmd_id).await,
+        format!("test-start\n{tests_token}")
+    );
+    tracker.shutdown().await;
 
     tmux::kill_session(&session.id, socket_opt)
         .await
@@ -1201,7 +1236,6 @@ async fn test_send_keys_and_capture() {
     let session_name = unique_session_name("sendkeys-test");
     fixture.track_session(&session_name);
 
-    use std::time::Duration;
     use tmux_mcp_rs::tmux;
 
     let socket = fixture.socket();
@@ -1218,22 +1252,20 @@ async fn test_send_keys_and_capture() {
         .expect("list panes");
     let pane_id = &panes[0].id;
 
-    tmux::send_keys(pane_id, "echo 'sent-via-keys'", false, socket_opt)
+    let line = "printf 'sent-via-%s\\n' keys";
+    tmux::send_keys(pane_id, line, true, socket_opt)
         .await
         .expect("send keys");
+    let pending = wait_for_pane_output(pane_id, line, Duration::from_secs(2), socket).await;
+    assert!(
+        !pending.contains("sent-via-keys"),
+        "submitted before Enter: {pending}"
+    );
     tmux::send_keys(pane_id, "Enter", false, socket_opt)
         .await
         .expect("send enter");
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let content = tmux::capture_pane(pane_id, Some(50), false, None, None, false, socket_opt)
-        .await
-        .expect("capture pane");
-    assert!(
-        content.contains("sent-via-keys"),
-        "Output should contain sent text: {content}"
-    );
+    wait_for_pane_output(pane_id, "sent-via-keys", Duration::from_secs(2), socket).await;
 
     tmux::kill_session(&session.id, socket_opt)
         .await
@@ -1474,11 +1506,10 @@ async fn test_workflow_audit_context_bundle() {
     let session_name = unique_session_name("workflow-audit");
     fixture.track_session(&session_name);
 
-    use tmux_mcp_rs::{commands::CommandTracker, tmux, types::ShellType};
+    use tmux_mcp_rs::tmux;
 
     let socket = fixture.socket();
     let socket_opt = Some(socket);
-    let socket_owned = Some(socket.to_string());
 
     let session = tmux::create_session(&session_name, socket_opt)
         .await
@@ -1494,18 +1525,12 @@ async fn test_workflow_audit_context_bundle() {
     let token = format!("audit-{session_name}");
     let tracker = CommandTracker::new(ShellType::Bash);
     let cmd_id = tracker
-        .execute_command(
-            pane_id,
-            &format!("echo {token}"),
-            false,
-            false,
-            None,
-            socket_owned.clone(),
-        )
+        .submit(CommandSpec::new(pane_id, format!("echo {token}")).socket(socket))
         .await
         .expect("execute command");
 
-    assert!(completed_output(&tracker, &cmd_id).await.contains(&token));
+    assert_eq!(completed_output(&tracker, cmd_id).await, token);
+    tracker.shutdown().await;
 
     let output = wait_for_pane_output(pane_id, &token, Duration::from_secs(2), socket).await;
     assert!(output.contains(&token));

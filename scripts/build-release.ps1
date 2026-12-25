@@ -4,4 +4,5 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-cargo build --release --target $Target
+cargo build --locked --release --target $Target
+exit $LASTEXITCODE

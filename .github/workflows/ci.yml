@@ -12,7 +12,7 @@ jobs:
     name: Rustfmt Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -24,36 +24,48 @@ jobs:
     name: Clippy Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   test:
-    name: Test Suite
+    name: Test Suite (${{ matrix.profile }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: default
+            flags: ''
+          - profile: hardened
+            flags: --no-default-features
+          - profile: interactive
+            flags: --no-default-features --features interactive
+          - profile: special-keys
+            flags: --no-default-features --features special-keys
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Run tests
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets ${{ matrix.flags }}
 
   integration:
     name: Integration Tests (real tmux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Install tmux and zsh
-        run: sudo apt-get update && sudo apt-get install -y tmux zsh
+      - name: Install tmux, Zsh and Fish
+        run: sudo apt-get update && sudo apt-get install -y tmux zsh fish
       - name: Show tmux version
         run: tmux -V
       - name: Run integration tests
         env:
           TMUX_MCP_INTEGRATION: "1"
-        run: cargo test --test integration
+        run: cargo test --locked --test integration --test protocol

@@ -95,6 +95,10 @@ const TOOL_MANIFEST: &[ToolManifestEntry] = &[
         groups: &["capture", "read"],
     },
     ToolManifestEntry {
+        name: "inspect-pane",
+        groups: &["capture", "read"],
+    },
+    ToolManifestEntry {
         name: "show-buffer",
         groups: &["buffer-read", "read"],
     },
@@ -401,11 +405,11 @@ pub enum CommandFilterMode {
     Denylist,
 }
 
-/// `[shell]` section: default dialect for tracked-command marker wrapping.
+/// `[shell]` section: live dialect selection for tracked commands.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ShellConfig {
-    /// One of `bash`, `zsh`, or `fish` (CLI `--shell-type` wins when unset).
+    /// One of `auto`, `bash`, `zsh`, or `fish` (CLI `--shell-type` wins when unset).
     #[serde(rename = "type")]
     pub shell_type: Option<String>,
 }
@@ -465,9 +469,6 @@ pub struct SecurityConfig {
     /// Gates `execute-command`, `get-command-result`, and `cancel-command`.
     #[serde(default = "default_true")]
     pub allow_execute_command: bool,
-    /// Gates `rawMode` on `execute-command` (tracked wrappers skipped).
-    #[serde(default = "default_true")]
-    pub allow_raw_mode: bool,
     /// Gates interactive and special-key injection tools (`send-keys`, `paste-text`, …).
     #[serde(default = "default_true")]
     pub allow_send_keys: bool,
@@ -521,7 +522,6 @@ impl Default for SecurityConfig {
         Self {
             enabled: true,
             allow_execute_command: true,
-            allow_raw_mode: true,
             allow_send_keys: true,
             allow_kill: true,
             allow_create: true,
@@ -562,6 +562,56 @@ pub struct ConfigFile {
     /// When paste-buffer search spills large buffers to temp files.
     #[serde(default)]
     pub search: SearchConfig,
+}
+
+impl ConfigFile {
+    /// Parse one startup snapshot, reporting all retired settings together.
+    pub fn parse(contents: &str) -> Result<Self> {
+        let table: toml::Table = toml::from_str(contents).map_err(|e| Error::Config {
+            message: e.to_string(),
+        })?;
+        let retired = [
+            (
+                "security",
+                "allow_raw_mode",
+                "use allow_send_keys for interactive input",
+            ),
+            (
+                "tracking",
+                "capture_backoff_factor",
+                "remove this unused setting",
+            ),
+            (
+                "tracking",
+                "completed_max_entries",
+                "use max_entries for all records",
+            ),
+        ]
+        .into_iter()
+        .filter(|(section, key, _)| table.get(*section).and_then(|v| v.get(*key)).is_some())
+        .map(|(section, key, help)| format!("{section}.{key}: {help}"))
+        .collect::<Vec<_>>();
+        if !retired.is_empty() {
+            return Err(Error::Config {
+                message: retired.join("; "),
+            });
+        }
+        let config: Self = table
+            .try_into()
+            .map_err(|e: toml::de::Error| Error::Config {
+                message: e.to_string(),
+            })?;
+        if config.tracking.completed_retention_minutes < 5
+            || !(1..=1000).contains(&config.tracking.max_entries)
+        {
+            return Err(Error::Config {
+                message:
+                    "tracking requires completed_retention_minutes >= 5 and max_entries in 1..=1000"
+                        .into(),
+            });
+        }
+        Ok(config)
+    }
 }
 
 /// Compiled runtime enforcer for tool, target, path, and command policy checks.
@@ -660,9 +710,9 @@ impl SecurityPolicy {
             | "break-pane"
             | "swap-pane"
             | "set-synchronize-panes" => self.config.allow_move,
-            "capture-pane" | "show-buffer" | "save-buffer" | "load-buffer" | "delete-buffer"
-            | "set-buffer" | "append-buffer" | "rename-buffer" | "search-buffer"
-            | "subsearch-buffer" => self.config.allow_capture,
+            "inspect-pane" | "capture-pane" | "show-buffer" | "save-buffer" | "load-buffer"
+            | "delete-buffer" | "set-buffer" | "append-buffer" | "rename-buffer"
+            | "search-buffer" | "subsearch-buffer" => self.config.allow_capture,
             "socket-for-path"
             | "list-sessions"
             | "list-windows"
@@ -671,7 +721,7 @@ impl SecurityPolicy {
             | "get-current-session"
             | "list-clients"
             | "list-buffers" => self.config.allow_list,
-            _ => true,
+            _ => false,
         };
 
         if !allowed {
@@ -832,21 +882,6 @@ impl SecurityPolicy {
                     })
                 }
             }
-        }
-    }
-
-    /// Validate that raw mode is permitted by policy.
-    pub fn check_raw_mode(&self) -> Result<()> {
-        if !self.config.enabled {
-            return Ok(());
-        }
-
-        if self.config.allow_raw_mode {
-            Ok(())
-        } else {
-            Err(Error::PolicyDenied {
-                message: "raw mode is not allowed by security policy".to_string(),
-            })
         }
     }
 
@@ -1969,13 +2004,12 @@ mod tests {
         assert!(policy.check_session("other-session").is_ok());
         assert!(policy.check_pane("%9").is_ok());
         assert!(policy.check_socket(Some("/tmp/ignored.sock")).is_ok());
-        assert!(policy.check_raw_mode().is_ok());
     }
 
     #[test]
-    fn test_check_tool_allows_unknown() {
+    fn test_check_tool_denies_unknown() {
         let policy = SecurityPolicy::default();
-        assert!(policy.check_tool("unknown-tool").is_ok());
+        assert!(policy.check_tool("unknown-tool").is_err());
     }
 
     #[test]

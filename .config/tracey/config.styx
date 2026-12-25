@@ -1,0 +1,13 @@
+specs (
+  {
+    name tmux-mcp-rs
+    include (README.md)
+    impls (
+      {
+        name rust
+        include (src/**/*.rs tests/**/*.rs)
+        test_include (tests/**/*.rs)
+      }
+    )
+  }
+)

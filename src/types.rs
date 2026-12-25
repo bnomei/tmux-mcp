@@ -242,18 +242,18 @@ pub struct SessionTree {
 /// Shell dialect used when wrapping tracked commands with START/DONE markers.
 ///
 /// Affects exit-status expansion (`$?` vs `$status`) inside the tracker epilogue.
-/// Pane `current_command` may override the process default at launch time.
+/// Explicit dialects require a matching foreground shell at launch time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ShellType {
     /// Bash-style `$?` exit-status expansion in the tracker epilogue.
-    #[default]
     Bash,
     /// Zsh-style `$?` exit-status expansion (same token as bash).
     Zsh,
     /// Fish-style `$status` exit-status expansion.
     Fish,
-    /// Treat like bash-style `$?` when the pane shell cannot be identified.
+    /// Detect the live dialect. Never dispatch into an unidentified program.
+    #[default]
     Unknown,
 }
 
@@ -263,7 +263,7 @@ pub enum ShellType {
 pub enum CommandStatus {
     /// Accepted but waiting for the pane's tracked-command queue head.
     Queued,
-    /// Keys sent / side-channel watcher active (or tracking disabled after send).
+    /// Keys sent and side-channel watcher active.
     Running,
     /// Side channel reported exit code 0.
     Completed,
@@ -297,93 +297,15 @@ impl CommandStatus {
     }
 }
 
-/// Canonical MCP resource URI for a tracked command result.
-pub fn command_resource_uri(command_id: &str) -> String {
-    format!("tmux://command/{command_id}/result")
-}
-
-/// Shared tool/resource snapshot for a tracked command (schemaVersion 1).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct CommandSnapshot {
-    /// Opaque command id from `execute-command`.
-    pub command_id: String,
-    /// Canonical `tmux://command/{id}/result` URI.
-    pub resource_uri: String,
-    pub status: CommandStatus,
-    /// Side-channel exit code when terminal with a known code.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// Original command text as requested by the client.
-    pub command: String,
-    /// Target pane id (`%N`).
-    pub pane_id: String,
-    /// Effective socket used for this send after resolve.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub socket: Option<String>,
-    /// Bounded pane text, a tracking-disabled diagnostic, or omitted when marker loss
-    /// prevents safe isolation. Diagnostics always pair with `output_truncated = true`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
-    /// True when `output` is unavailable or incomplete within the bounded capture.
-    ///
-    /// This describes capture completeness, not whether the command lifecycle is terminal.
-    pub output_truncated: bool,
-    /// Wall time from accept to completion (or now if still running).
-    pub elapsed_ms: u64,
-    /// Explanation for a pending interrupt, cancellation, or tracking error.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// Present on get-command-result when a wait budget expired while still non-terminal.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wait_timed_out: Option<bool>,
-    /// Wire schema version (currently [`CommandSnapshot::SCHEMA_VERSION`]).
-    pub schema_version: u32,
-}
-
-impl CommandSnapshot {
-    /// Wire schema version embedded in every tool/resource snapshot (currently 1).
-    pub const SCHEMA_VERSION: u32 = 1;
-
-    /// Project in-memory tracking state into the shared MCP snapshot shape.
-    ///
-    /// `wait_timed_out` is set only when `get-command-result` hit its wait budget
-    /// while the command was still non-terminal; other callers pass `None`.
-    pub fn from_execution(exec: &CommandExecution, wait_timed_out: Option<bool>) -> Self {
-        let elapsed = exec
-            .completed_at
-            .unwrap_or_else(Instant::now)
-            .saturating_duration_since(exec.started_at);
-        Self {
-            command_id: exec.id.clone(),
-            resource_uri: command_resource_uri(&exec.id),
-            status: exec.status,
-            exit_code: exec.exit_code,
-            command: exec.command.clone(),
-            pane_id: exec.pane_id.clone(),
-            socket: exec.socket.clone(),
-            output: exec.output.clone(),
-            output_truncated: exec.output_truncated,
-            elapsed_ms: elapsed.as_millis() as u64,
-            reason: exec.reason.clone(),
-            wait_timed_out,
-            schema_version: Self::SCHEMA_VERSION,
-        }
-    }
-}
-
-/// In-memory record of a command sent to a pane.
 ///
 /// Not serialized on the wire as-is; MCP tools project selected fields into tool output.
 /// Side-channel secrets are stored separately and never appear here.
 #[derive(Debug, Clone)]
-pub struct CommandExecution {
-    /// Opaque command id returned by `execute-command` and used in resource URIs.
+pub(crate) struct CommandExecution {
+    /// Opaque command id returned by `execute-command`.
     pub id: String,
     /// Target pane id (`%N`) for this send.
     pub pane_id: String,
-    /// Effective socket path used for this send (after resolve).
-    pub socket: Option<String>,
     /// Original command text as requested by the client (not the wrapped form).
     pub command: String,
     pub status: CommandStatus,
@@ -391,8 +313,7 @@ pub struct CommandExecution {
     pub exit_code: Option<i32>,
     /// Optional bounded partial or final pane text between START/DONE markers.
     /// `Some("")` means the bounded markers prove the command emitted no text;
-    /// `None` means no safely isolated output is currently available. Tracking-disabled
-    /// records instead carry a diagnostic string and keep `output_truncated = true`.
+    /// `None` means no safely isolated output is currently available.
     pub output: Option<String>,
     /// Whether the bounded pane capture could not recover complete output boundaries.
     /// This is independent of command completion, which is side-channel authoritative.
@@ -403,10 +324,6 @@ pub struct CommandExecution {
     pub started_at: Instant,
     /// Set when status becomes terminal.
     pub completed_at: Option<Instant>,
-    /// True when the client requested raw key injection without tracking wrappers.
-    pub raw_mode: bool,
-    /// True when raw_mode/no_enter skipped side-channel tracking entirely.
-    pub tracking_disabled: bool,
 }
 
 #[cfg(test)]
@@ -419,33 +336,5 @@ mod tests {
             serde_json::to_value(CommandStatus::TrackingError).unwrap(),
             "tracking_error"
         );
-    }
-
-    #[test]
-    fn command_snapshot_preserves_output_capture_completeness() {
-        let now = Instant::now();
-        let execution = CommandExecution {
-            id: "cmd-1".to_string(),
-            pane_id: "%1".to_string(),
-            socket: Some("/tmp/tmux.sock".to_string()),
-            command: "printf tail".to_string(),
-            status: CommandStatus::Completed,
-            exit_code: Some(0),
-            output: Some("tail".to_string()),
-            output_truncated: true,
-            reason: None,
-            started_at: now,
-            completed_at: Some(now),
-            raw_mode: false,
-            tracking_disabled: false,
-        };
-
-        let snapshot = CommandSnapshot::from_execution(&execution, None);
-        assert_eq!(snapshot.output.as_deref(), Some("tail"));
-        assert!(snapshot.output_truncated);
-
-        let wire = serde_json::to_value(snapshot).expect("serialize command snapshot");
-        assert_eq!(wire["output"], "tail");
-        assert_eq!(wire["outputTruncated"], true);
     }
 }

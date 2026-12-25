@@ -12,13 +12,21 @@ GitHub Release assets feed npm, Docker, and Homebrew, so tag/build first.
 
 ## Before You Tag
 
-1. Update `Cargo.toml` `[package].version` (and optionally keep `npm/tmux-mcp-rs/package.json` version in sync for local docs; the release workflow rewrites npm version from the tag at publish time).
-2. Optional: update `CHANGELOG.md` / README notes.
-3. Run tests if needed:
+1. Synchronize `Cargo.toml`, `Cargo.lock`, `npm/tmux-mcp-rs/package.json`, the Dockerfile default and packaging examples. The workflow rejects tags other than `vX.Y.Z` matching Cargo metadata.
+2. Update the changelog, CLI examples, configuration migration and both bundled guides. Replace old locally installed guide copies with the release versions.
+3. Install tmux, Bash, Zsh and Fish. Run the CI checks:
    ```bash
-   cargo test --lib
-   cargo test --test cli
+   cargo fmt --all -- --check
+   cargo clippy --locked --all-targets --all-features -- -D warnings
+   cargo test --locked --all-targets
+   cargo test --locked --all-targets --no-default-features
+   cargo test --locked --all-targets --no-default-features --features interactive
+   cargo test --locked --all-targets --no-default-features --features special-keys
+   TMUX_MCP_INTEGRATION=1 cargo test --locked --test integration --test protocol
+   cargo package --locked
    ```
+4. Run the [local packaging smoke](../packaging/README.md#release-asset-matrix) and the [MCP Apps host check](../tests/inspector-host.mjs). Verify prompt preservation, SSH routing and socket isolation, and try the installed server in Amp and a Tasks client. Confirm an abandoned wait does not interrupt the pane, explicit cancellation works, and a restart invalidates previous task IDs.
+5. Obtain release approval before pushing the tag. Drain tracked jobs before replacing a server. For rollback, start the previous binary with its own configuration in a fresh pane; never replay unfinished commands automatically.
 
 ## Release (Every Time)
 
@@ -32,7 +40,7 @@ GitHub Release assets feed npm, Docker, and Homebrew, so tag/build first.
 2. Create and push a tag (triggers the `Release` workflow):
    ```bash
    git tag vX.Y.Z
-   git push --tags
+   git push origin vX.Y.Z
    ```
 
    Or use workflow_dispatch with input `tag=vX.Y.Z`.
@@ -47,8 +55,9 @@ GitHub Release assets feed npm, Docker, and Homebrew, so tag/build first.
    - Uploads assets like:
      - `tmux-mcp-rs-vX.Y.Z-<target>.tar.gz` (+ `.sha256`) on Unix
      - `tmux-mcp-rs-vX.Y.Z-<target>.zip` (+ `.sha256`) on Windows
-   - Builds/pushes multi-arch Docker image to `ghcr.io/bnomei/tmux-mcp`
-   - Publishes `@bnomei/tmux-mcp-rs` to npm when `NPM_TOKEN` is set
+   - Publishes one GitHub Release after all five builds succeed. Native macOS and Linux x64 archives are checked before upload.
+   - Tests both Docker architectures and the installed npm tarball against the release downloads. `scripts/smoke-release.py` checks the version and byte-compares both `resources/read` guide responses with the tagged files from outside the checkout.
+   - Pushes the multi-arch image to `ghcr.io/bnomei/tmux-mcp` and publishes the tested `@bnomei/tmux-mcp-rs` tarball to npm when `NPM_TOKEN` is set (only npm publication needs this token).
 
 4. Verify the GitHub Release has all assets and that the GHCR tags exist.
 
@@ -56,7 +65,7 @@ GitHub Release assets feed npm, Docker, and Homebrew, so tag/build first.
 
 ```bash
 cargo login <CRATES_IO_TOKEN>
-cargo publish
+cargo publish --locked
 ```
 
 (`release-prepare.yml` can open a release-plz PR when configured with `CARGO_REGISTRY_TOKEN`.)
@@ -86,10 +95,11 @@ docker run --rm ghcr.io/bnomei/tmux-mcp:X.Y.Z --version
 1. Tap repo: `bnomei/homebrew-tmux-mcp`, formula `Formula/tmux-mcp-rs.rb`.
 2. Set `version` to `X.Y.Z` and update each `sha256` from the GitHub Release `.sha256` assets.
 3. Commit and push the tap.
-4. Optional:
+4. From the matching tmux-mcp checkout, verify the installed formula:
    ```bash
    brew install bnomei/tmux-mcp/tmux-mcp-rs
    brew test bnomei/tmux-mcp/tmux-mcp-rs
+   python3 scripts/smoke-release.py X.Y.Z "$(brew --prefix bnomei/tmux-mcp/tmux-mcp-rs)/bin/tmux-mcp-rs"
    ```
 
 ## First Release Checklist

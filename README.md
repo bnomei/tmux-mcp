@@ -2,280 +2,144 @@
 
 [![Crates.io Version](https://img.shields.io/crates/v/tmux-mcp-rs)](https://crates.io/crates/tmux-mcp-rs)
 [![CI](https://img.shields.io/github/actions/workflow/status/bnomei/tmux-mcp/ci.yml?branch=main)](https://github.com/bnomei/tmux-mcp/actions/workflows/ci.yml)
-[![Crates.io Downloads](https://img.shields.io/crates/d/tmux-mcp-rs)](https://crates.io/crates/tmux-mcp-rs)
-[![License](https://img.shields.io/crates/l/tmux-mcp-rs)](https://crates.io/crates/tmux-mcp-rs)
-[![Discord](https://flat.badgen.net/badge/discord/bnomei?color=7289da&icon=discord&label)](https://discordapp.com/users/bnomei)
-[![Buymecoffee](https://flat.badgen.net/badge/icon/donate?icon=buymeacoffee&color=FF813F&label)](https://www.buymeacoffee.com/bnomei)
+[![License](https://img.shields.io/crates/l/tmux-mcp-rs)](LICENSE)
 
-`tmux-mcp-rs` is a Model Context Protocol (MCP) server for tmux. It lets MCP clients create sessions, shape windows and panes, run tracked commands, inspect output, manage tmux buffers, and drive interactive terminal programs through structured tools instead of brittle screen scraping.
+Run commands in a real tmux terminal that you can attach to while an MCP client works. A §Tracked Command gives you a shell exit status even when the output has scrolled away. Use the [quick start](#use) to try it on an isolated socket or see the [1.0.0 migration notes](CHANGELOG.md) before upgrading.
 
-Use it when an agent needs a real TTY, long-running commands, parallel panes, resumable terminal state, or a tmux session that a human can attach to during the same task.
+> **The default policy is permissive.** A client can run commands, type into panes, read sensitive output and change sessions. A separate socket isolates terminals, not files or processes. Use a dedicated OS account or container for untrusted work.
 
-> [!WARNING]
-> This server can let an MCP client run shell commands, type into panes, read terminal output, modify tmux sessions, and read or write tmux buffers. The default runtime policy is permissive. Use isolated tmux sockets and a `config.toml` policy before exposing it to a client you do not fully trust.
+## Capabilities
 
-## Contents
+### Access and targeting
 
-- [What the server provides](#what-the-server-provides)
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Quick start](#quick-start)
-- [Client configuration](#client-configuration)
-- [Configuration reference](#configuration-reference)
-- [Security hardening](#security-hardening)
-- [MCP tool reference](#mcp-tool-reference)
-- [MCP resource reference](#mcp-resource-reference)
-- [Remote and socket workflows](#remote-and-socket-workflows)
-- [Agent workflow patterns](#agent-workflow-patterns)
-- [Development](#development)
-- [Notes and limitations](#notes-and-limitations)
-- [Source anchors](#source-anchors)
+r[tmux.config.startup]
+The server reads TOML only with `--config`. Invalid policy expressions and unknown tool or group names fail startup rather than silently widening access.
 
-## What the server provides
+r[tmux.shell.selection]
+The CLI detects the foreground shell at dispatch by default. An explicit dialect must match. A mismatch or an unidentified program ends the command as `not_sent` without typing.
 
-- Session, window, pane, client, and buffer tools with structured inputs and outputs.
-- `execute-command`, `get-command-result`, and `cancel-command` for tracked shell commands with command IDs, resource URIs, status, output, and side-channel exit codes (optional `waitMs`; prefer resource subscribe for completion).
-- Pane, window, session, client, server, and tracked-command resources for lightweight state checks without re-running tools.
-- Optional raw input tools for interactive programs, prompts, REPLs, and TUIs.
-- Runtime policy controls for tool filtering, command filtering, socket/session/pane scoping, and coarse operation groups.
-- Compile-time feature flags that remove raw input tools from the binary for hardened builds.
-- Optional SSH routing so the local MCP server can control a remote tmux server.
+r[tmux.policy.scope]
+Tool availability follows the build and runtime policy. Composite operations and direct reads require the underlying permissions; command reads and cancellation check their own permissions against the recorded target, including its current session. Only verified destruction permits historical authorization against the last known authorized session.
 
-The MCP path is usually more reliable than a plain tmux skill because every operation has a named tool, typed parameters, stable IDs, and structured responses. Clients do not need to infer pane IDs from captured text or parse command output to determine whether a command has finished.
+### Command results
 
-## Requirements
+r[tmux.command.admission]
+Each accepted `execute-command` submits one command to a FIFO queue for that pane on that server and socket. The server rejects excess work before typing, with at most 32 waiting per pane, and checks the live target again before dispatch. A new call is a new submission, not a retry of the previous ID.
 
-- tmux 3.0 or newer on `PATH`.
-- Rust 1.70 or newer when building from source.
-- A shell supported by the command tracker: `bash`, `zsh`, or `fish`.
+r[tmux.command.receipt]
+If a command was accepted but the server cannot authorize the first result read, the error includes its `commandId` without output. Use `get-command-result` with that ID. Never resubmit the command to recover a missing result.
 
-On startup the server runs `tmux -V`. It exits when it detects tmux 2.x because tmux 2.x uses different output formats and split flags. If the version cannot be detected, startup continues and tmux errors are reported by the affected tool calls.
+r[tmux.command.wait]
+`execute-command` waits 250 ms by default; `get-command-result` defaults to an immediate read. Both accept `waitMs` from 0 to 120000; an elapsed positive wait on unfinished work sets `waitTimedOut` on that snapshot only. Abandoning the wait does not interrupt the command.
 
-## Installation
+r[tmux.command.snapshot]
+Version 2 snapshots identify the command and pane and report elapsed time and status. `queued` has no exit code; `running` includes a phase. A shell exit of zero means `completed`, a nonzero exit means `failed` unless cancellation is confirmed, and pane text proves neither.
 
-### Cargo
+r[tmux.command.capture]
+A final capture contains `text` and `truncated` or an `unavailable` reason, not invented empty output. The server keeps at most the last 64 KiB of attributable text on a UTF-8 boundary and does not recapture on later reads. This is a pane excerpt, not a separate stdout stream.
 
-```bash
-cargo install tmux-mcp-rs
+r[tmux.command.cancel]
+`cancel-command` withdraws queued work or requests one interrupt for a verified foreground job. It can refuse an unsafe interrupt; `interrupt_pending` is not confirmation. Exit 130 after that interrupt means `cancelled`, but normal completion can win the race.
+
+r[tmux.command.uncertainty]
+An overdue command remains running and keeps its place; queue time does not count toward the threshold. A `tracking_error` distinguishes `not_sent` from `outcome_unknown`. An unknown outcome blocks reuse even after history expires, until late exit proof or verified pane destruction.
+
+r[tmux.command.retention]
+Live records and the first five minutes of terminal history are protected from capacity eviction. Shutdown stops dispatch without killing user shells; restarting loses the in-memory IDs and reservations.
+
+r[tmux.input.recipients]
+Interactive input is separate from tracked execution. The server checks all recipients, including synchronized panes, and refuses to type if any recipient cannot be verified or is launching a command.
+
+### MCP clients
+
+r[tmux.tasks.negotiation]
+The server advertises Tasks only when execution and retrieval are available. A §Native Task is issued only for unfinished work when the current request opts in to `io.modelcontextprotocol/tasks`; its `taskId` is the command ID. Other callers receive an ordinary result, including callers whose command has already finished.
+
+r[tmux.tasks.lifecycle]
+`tasks/get` reports working until the result is ready. A nonzero exit or tracking error completes the task with `isError: true` in the nested tool result; confirmed cancellation returns `cancelled` without a result. `tasks/cancel` acknowledges intent, not termination, and `tasks/update` never types into a pane.
+
+r[tmux.tools.results]
+Tools return readable text alongside native JSON on success. Whole lists are arrays, `socket-for-path` returns a string, and `find-session` returns an object or explicit `null` for no match, not for denial. Captures include bounds and truncation; mutations without a returned entity acknowledge success with `{"ok":true}`.
+
+r[tmux.buffer.search]
+`search-buffer` and `subsearch-buffer` return byte offsets and continuation cursors for bounded searches. Ordinary searches with a progress token report bytes scanned; cancelling the request stops the streaming read.
+
+r[tmux.resources.catalog]
+Live `tmux://` resources describe the default socket. The server filters before paging by opaque cursor, with up to 100 resources per page. Cache hints are private: zero lifetime for live data and 60 seconds for stable catalogs and packaged files.
+
+r[tmux.resources.changes]
+`subscriptions/listen` can invalidate authorized session trees after topology changes made through this server. Reread the tree after a notification or a gap; this is not a feed of external tmux activity.
+
+r[tmux.skills.catalog]
+`skills/list` and `skills/get` describe the guides packaged with the binary, including file sizes and SHA-256 digests. `resources/read` serves the exact Markdown at the listed `skill://` URI. Each guide requires its workflow's tools, and reading it grants no extra permissions.
+
+r[tmux.session.handoff]
+The `session-handoff` prompt gives a bounded §Session Handoff for an authorized `sessionId` on the default socket, without scrollback or command execution. Argument completion suggests only permitted targets.
+
+r[tmux.pane.inspector]
+`inspect-pane` returns plain text and JSON and links the read-only §Pane Inspector at `ui://tmux/inspector.html`. Inspection and refresh require `inspect-pane`, `list-panes` and `capture-pane`; queue summaries additionally require `get-command-result`. The App displays terminal content as literal text and does not send input.
+
+r[tmux.inspector.live]
+Choose **Live** to refresh the visible pane automatically, or **Pause** to stop. Scroll up to hold the current output and use **Jump to latest** to follow again. Refresh checks the original `targetId` and permissions every time. A matching `knownRevision` returns `unchanged: true` without another copy of the output. If access is denied or the pane is gone or replaced, the App clears the snapshot and stops polling.
+
+Live uses one read at a time through the host. It polls after 0.5 seconds during execution or changing output, 2 seconds for queued work and 5 seconds when idle. SSH reads run less frequently. Transport failures back off to 30 seconds. The display samples the terminal, so it may miss short-lived output. Use the tracked command result for the actual exit status.
+
+## Use
+
+### Start an isolated session
+
+Install tmux 3.0 or newer and choose one installation method. Source builds require Rust 1.89 or newer. Use `--shell-type auto` for mixed Bash, Zsh and Fish panes.
+
+```sh
+cargo install tmux-mcp-rs --locked
+# or: brew install bnomei/tmux-mcp/tmux-mcp-rs
+# or: npx @bnomei/tmux-mcp-rs --version
+# or, from this checkout: cargo build --release --locked
 ```
 
-### Homebrew
+Use a private directory you own. Start the session, then register the server with your client (Codex example):
 
-```bash
-brew install bnomei/tmux-mcp/tmux-mcp-rs
+```sh
+mkdir -p -m 700 "$HOME/.tmux-agent"
+sock="$HOME/.tmux-agent/workspace.sock"
+tmux -S "$sock" -f /dev/null new-session -d -s workspace bash
+codex mcp add tmux -- tmux-mcp-rs --socket "$sock" --shell-type bash
+tmux -S "$sock" attach -t workspace
 ```
 
-### npm
+For Claude Code use `claude mcp add --transport stdio tmux -- tmux-mcp-rs --socket "$sock"`. For Docker use `docker run --rm -i ghcr.io/bnomei/tmux-mcp:1.0.0`; its sessions run inside the container. See [packaging](packaging/README.md) or download a [release archive](https://github.com/bnomei/tmux-mcp/releases).
 
-```bash
-npx @bnomei/tmux-mcp-rs --version
-# or: npm install -g @bnomei/tmux-mcp-rs
-```
-
-The npm package is a thin wrapper: on first run it downloads the matching GitHub Release binary, verifies the `.sha256`, caches it, and forwards argv.
-
-### Docker
-
-```bash
-docker run --rm ghcr.io/bnomei/tmux-mcp:0.8.0 --version
-```
-
-The image is **self-contained**: it includes Alpine `tmux` 3.x and the prebuilt musl Linux binary. Sessions run **inside the container**, not on your desktop tmux server.
-
-- **Default (recommended for Docker):** isolated agent sandbox. Human attach uses `docker exec` (see below).
-- **Optional (Linux only):** mount a host tmux socket so the container drives a host-side server you can `tmux attach` to natively. Docker Desktop on macOS/Windows generally cannot reach host Unix sockets this way.
-- For easy human/agent co-attach on a laptop, prefer Homebrew, cargo, or npm on the host instead of Docker.
-
-stdio MCP client (keep stdin attached):
-
-```bash
-docker run --rm -i \
-  --name tmux-mcp \
-  -v "$PWD:/workspace" \
-  ghcr.io/bnomei/tmux-mcp:0.8.0
-```
-
-Watch a session created inside the container:
-
-```bash
-docker exec -it tmux-mcp tmux attach -t workspace
-```
-
-Linux host-socket wiring (advanced):
-
-```bash
-# host: start an isolated tmux server
-tmux -S /tmp/tmux-mcp-agent.sock -f /dev/null new-session -d -s workspace
-
-# container: talk to that socket (image still needs its own tmux client)
-docker run --rm -i \
-  -v /tmp/tmux-mcp-agent.sock:/tmp/tmux-mcp-agent.sock \
-  --user "$(id -u):$(id -g)" \
-  ghcr.io/bnomei/tmux-mcp:0.8.0 \
-  --socket /tmp/tmux-mcp-agent.sock
-
-# host: attach as usual
-tmux -S /tmp/tmux-mcp-agent.sock attach -t workspace
-```
-
-Match container UID/GID to the socket owner when permissions fail. More detail: [packaging/README.md](packaging/README.md#docker-image).
-
-### GitHub Releases
-
-Download a prebuilt archive from [GitHub Releases](https://github.com/bnomei/tmux-mcp/releases), extract it, and place `tmux-mcp-rs` on your `PATH`.
-
-### From source
-
-```bash
-git clone https://github.com/bnomei/tmux-mcp.git
-cd tmux-mcp
-cargo build --release
-```
-
-The binary is written to `target/release/tmux-mcp-rs`.
-
-### Verify the install
-
-```bash
-tmux -V
-tmux-mcp-rs --version
-```
-
-Expected output:
-
-```txt
-tmux 3.x
-tmux-mcp-rs <version>
-```
-## Quick start
-
-1. Add the server to your MCP client.
-
-   Codex CLI:
-
-   ```bash
-   codex mcp add tmux -- tmux-mcp-rs
-   ```
-
-   Claude Code:
-
-   ```bash
-   claude mcp add --transport stdio tmux -- tmux-mcp-rs
-   ```
-
-   Generic MCP client configuration:
-
-   ```json
-   {
-     "mcpServers": {
-       "tmux": {
-         "command": "tmux-mcp-rs"
-       }
-     }
-   }
-   ```
-
-2. In your MCP client, ask the agent to create or list tmux sessions.
-
-   A typical first task is:
-
-   ```txt
-   Create a tmux session named workspace, list its windows and panes, then run pwd in the first pane.
-   ```
-
-   The tool responses should include a session ID, window ID, pane ID, and a `commandId` for the tracked command.
-
-3. Attach to the same tmux session if you want to watch or participate.
-
-   ```bash
-   tmux attach -t workspace
-   ```
-
-For safer multi-agent work, start with an isolated socket instead of the default tmux server:
-
-```bash
-tmux -S /tmp/tmux-mcp-agent.sock -f /dev/null new-session -d -s workspace
-tmux -S /tmp/tmux-mcp-agent.sock attach -t workspace
-```
-
-Then configure the MCP server with `--socket /tmp/tmux-mcp-agent.sock`, `TMUX_MCP_SOCKET=/tmp/tmux-mcp-agent.sock`, or a per-tool `socket` override.
-
-## Client configuration
-
-Use `args` when your MCP client accepts JSON configuration:
+For Amp, set the absolute socket path in `amp.mcpServers`. This example limits the tools shown to the client; enforce access separately in TOML. Use one server per pane.
 
 ```json
 {
-  "mcpServers": {
+  "amp.mcpServers": {
     "tmux": {
       "command": "tmux-mcp-rs",
-      "args": [
-        "--shell-type",
-        "zsh",
-        "--socket",
-        "/tmp/tmux-mcp-agent.sock",
-        "--config",
-        "/path/to/config.toml"
-      ]
+      "args": ["--socket", "/home/me/.tmux-agent/workspace.sock"],
+      "includeTools": ["list-sessions", "list-windows", "list-panes", "execute-command", "get-command-result", "cancel-command", "capture-pane", "inspect-pane", "list-buffers", "show-buffer", "search-buffer", "subsearch-buffer"]
     }
   }
 }
 ```
 
-For a remote tmux server, add `--ssh`:
+### Run a command once
+
+1. Use `list-sessions`, `list-windows` and `list-panes` to find the intended pane. Substitute its exact ID for `%4` below.
+2. Call `execute-command` with `{"paneId":"%4","command":"false"}`. An immediate failure can look like this in `structuredContent`:
 
 ```json
-{
-  "mcpServers": {
-    "tmux": {
-      "command": "tmux-mcp-rs",
-      "args": [
-        "--ssh",
-        "user@host",
-        "--socket",
-        "/tmp/tmux-mcp-agent.sock"
-      ]
-    }
-  }
-}
+{"schemaVersion":2,"commandId":"e87d1f50-186b-4881-8499-1ab4e99407f0","paneId":"%4","status":"failed","elapsedMs":18,"exitCode":1,"capture":{"text":"","truncated":false}}
 ```
 
-Every MCP tool except `socket-for-path` accepts an optional `socket` parameter. If a tool omits it, the server uses the process default socket.
+3. For unfinished work call `get-command-result` with `{"commandId":"e87d1f50-186b-4881-8499-1ab4e99407f0","waitMs":5000}`, substituting the returned ID. To request interruption use `cancel-command` with just `commandId`. Neither follow-up accepts `socket`.
+4. A [2026-07-28 MCP](https://modelcontextprotocol.io/specification/2026-07-28) host receiving `resultType: "task"` polls `tasks/get` instead. Check the nested exit status, not just the outer task status. Never resubmit after an ambiguous response; inspect the pane and switch to a fresh isolated pane if the outcome remains unknown.
 
-## Configuration reference
+Use `inspect-pane` with `{"paneId":"%4","lines":100}` for live context, not proof of success. Even plain text can expose secrets. App rendering and automatic guide selection depend on the host. For manual installation use the matching [command guide](skills/tmux-via-mcp/SKILL.md) and [buffer guide](skills/tmux-buffer-explorer/SKILL.md).
 
-`tmux-mcp-rs` does not auto-load a config file. Pass one with `--config /path/to/config.toml`.
+### Configuration reference
 
-### CLI options
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--shell-type <SHELL>` | `bash` | Shell used for shell-aware command tracking. Supported values: `bash`, `zsh`, `fish`. If `[shell].type` exists in the config file, the config value wins. |
-| `--config <PATH>` | unset | TOML configuration file to read. Invalid TOML, invalid regexes, and unknown tools or groups fail startup. |
-| `--socket <PATH>` | tmux default socket | Sets `TMUX_MCP_SOCKET` for this server process. A per-tool `socket` parameter still wins for that call. |
-| `--ssh <CONNECTION>` | unset | Routes tmux commands through SSH. This value wins over `[ssh].remote` and `TMUX_MCP_SSH`. |
-| `--help` | n/a | Prints CLI help. |
-| `--version` | n/a | Prints the binary version. |
-
-### Environment variables
-
-| Variable | Description |
-| --- | --- |
-| `TMUX_MCP_SOCKET` | Default tmux socket path when no per-tool `socket` override is provided. If unset, the server uses tmux's default socket path: `$TMUX_TMPDIR/tmux-$UID/default`, or `/tmp/tmux-$UID/default` when `TMUX_TMPDIR` is unset. |
-| `TMUX_MCP_SSH` | SSH connection string used when `--ssh` and `[ssh].remote` are unset. The string is parsed with shell-word rules. Unbalanced quotes fail startup. |
-| `TMUX_MCP_TOOLS` | Per-process override for `[security.tools]`. Use `allow:<items>` or `deny:<items>`. Without a prefix, the value is treated as a denylist. |
-| `RUST_LOG` | Enables tracing output through `tracing-subscriber` when set. Logs are written to stderr. |
-
-Precedence rules:
-
-| Setting | Precedence |
-| --- | --- |
-| Socket | Per-tool `socket` parameter, then `--socket` or `TMUX_MCP_SOCKET`, then tmux default socket path. |
-| SSH | `--ssh`, then `[ssh].remote`, then `TMUX_MCP_SSH`, then no SSH. |
-| Shell type | `[shell].type`, then `--shell-type`, then `bash`. |
-| Tool filter | `TMUX_MCP_TOOLS`, then `[security.tools]`, then deny mode with no denied items. |
-
-### Example config
+Run `tmux-mcp-rs --config /path/to/config.toml`. This example targets an existing remote Zsh pane. Remove `[ssh]` for local use, adjust the paths and IDs, and choose patterns for your workload.
 
 ```toml
 [shell]
@@ -287,13 +151,12 @@ remote = "user@host"
 [security]
 enabled = true
 allow_execute_command = true
-allow_raw_mode = true
 allow_send_keys = false
-allow_kill = true
-allow_create = true
-allow_split = true
-allow_rename = true
-allow_move = true
+allow_kill = false
+allow_create = false
+allow_split = false
+allow_rename = false
+allow_move = false
 allow_capture = true
 allow_list = true
 allowed_sockets = ["/tmp/tmux-mcp-agent.sock"]
@@ -303,7 +166,7 @@ allowed_buffer_paths = ["/srv/tmux-mcp-buffers"]
 
 [security.command_filter]
 mode = "allowlist"
-patterns = ["^cargo ", "^git ", "^rg ", "^sed "]
+patterns = ["^pwd$", "^git status$"]
 
 [security.tools]
 mode = "deny"
@@ -313,345 +176,30 @@ items = ["@raw-input"]
 capture_initial_lines = 1000
 capture_max_lines = 16000
 completed_retention_minutes = 240
-completed_max_entries = 1000
+max_entries = 1000
 tracking_deadline_seconds = 600
 
 [search]
 streaming_threshold_bytes = 262144
 ```
 
-### Security options
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `security.enabled` | boolean | `true` | Enables policy checks. Set to `false` only when you want to bypass every policy check. |
-| `security.allow_execute_command` | boolean | `true` | Allows `execute-command`, `get-command-result`, and `cancel-command`. |
-| `security.allow_raw_mode` | boolean | `true` | Allows `execute-command` with `rawMode=true`, which sends the command without tracking markers. |
-| `security.allow_send_keys` | boolean | `true` | Allows raw input tools: `send-keys`, `send-hex`, `paste-text`, and special-key helpers. |
-| `security.allow_kill` | boolean | `true` | Allows `kill-session`, `kill-window`, `kill-pane`, and `detach-client`. |
-| `security.allow_create` | boolean | `true` | Allows `create-session` and `create-window`. |
-| `security.allow_split` | boolean | `true` | Allows `split-pane`. |
-| `security.allow_rename` | boolean | `true` | Allows session, window, and pane rename tools. |
-| `security.allow_move` | boolean | `true` | Allows focus, resize, zoom, layout, join, break, swap, move, and synchronize-panes tools. |
-| `security.allow_capture` | boolean | `true` | Allows `capture-pane` and tmux buffer read, write, and search tools. Buffer file operations are part of this capture surface. |
-| `security.allow_list` | boolean | `true` | Allows session, window, pane, client, buffer, and current-session listing tools. |
-| `security.allowed_sockets` | string array or unset | unset | When set, the effective socket for every tool and resource request must exactly match one of these paths. |
-| `security.allowed_sessions` | string array or unset | unset | When set, session-scoped operations are limited to exact tmux session IDs or names in the list. |
-| `security.allowed_panes` | string array or unset | unset | When set, direct pane operations are limited to the listed pane IDs. |
-| `security.allowed_buffer_paths` | string array or unset | unset | Canonical directories allowed for `save-buffer` and `load-buffer`. When unset, paths must be relative and stay under the local temp directory's `tmux-mcp-buffers/` directory, or `/tmp/tmux-mcp-buffers/` over SSH. An empty list denies all buffer file paths. |
-| `security.command_filter.mode` | `off`, `allowlist`, `denylist` | `off` | Regex command filter mode. |
-| `security.command_filter.patterns` | string array | `[]` | Regex patterns used by the command filter. |
-| `security.tools.mode` | `deny`, `allow` | `deny` | Runtime tool-surface filter mode. |
-| `security.tools.items` | string array | `[]` | Exact tool names or groups such as `@raw-input`. |
-
-`security.command_filter` checks each non-empty shell statement for `execute-command`, `send-keys` (literal and non-literal), `paste-text`, `set-buffer`, `append-buffer`, and the decoded bytes passed to `send-hex`. It splits unquoted `;`, `|`, `&`, and newlines, then recursively checks command substitutions, process substitutions, subshells, and brace groups. It rejects shell forms it cannot safely analyze, including ANSI-C `$'...'` quoting and shell `-c` wrappers. It does not screen special-key helpers. For a hard boundary, disable raw input tools at runtime or compile them out.
-
-### Tracking options
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `tracking.capture_initial_lines` | `1000` | Pane lines captured when refreshing partial output for a running command. |
-| `tracking.capture_max_lines` | `16000` | Maximum pane lines captured when extracting final output between the human-visible START/DONE markers. |
-| `tracking.capture_backoff_factor` | `2` | Accepted for configuration compatibility. Side-channel completion no longer uses capture backoff. |
-| `tracking.completed_retention_minutes` | `240` | Age limit for completed command history retained in memory. |
-| `tracking.completed_max_entries` | `1000` | Maximum completed command entries retained in memory. Set to `0` to disable entry-count pruning and rely on retention time only. |
-| `tracking.tracking_deadline_seconds` | `600` | How long the side-channel watcher waits for `tmux wait-for` before marking `tracking_error`. |
-
-### Search options
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `search.streaming_threshold_bytes` | `262144` | Buffer size threshold where search streams through a temp file instead of loading the full buffer text into one string for the search pass. |
-
-## Security hardening
-
-By default, policy enforcement is enabled but permissive:
-
-- All coarse `allow_*` gates are `true`.
-- `command_filter.mode` is `off`.
-- `allowed_sockets`, `allowed_sessions`, `allowed_panes`, and `allowed_buffer_paths` are unset. Buffer file operations remain restricted to the default temp-directory sandbox.
-- `[security.tools]` is deny mode with no denied items.
-
-That default is convenient for local experimentation, but it is not a sandbox.
-
-### Use an isolated tmux socket
-
-```bash
-tmux -S /tmp/tmux-mcp-agent.sock -f /dev/null new-session -d -s workspace
-tmux-mcp-rs --socket /tmp/tmux-mcp-agent.sock --config config.toml
-```
-
-```toml
-[security]
-allowed_sockets = ["/tmp/tmux-mcp-agent.sock"]
-```
-
-When `allowed_sockets` is set, calls without an explicit socket still resolve to the process default socket and must match the allowlist.
-
-### Remove raw input at runtime
-
-```toml
-[security]
-allow_send_keys = false
-
-[security.tools]
-mode = "deny"
-items = ["@raw-input"]
-```
-
-Use this when shell input should go through `execute-command` so command filtering and command-result tracking remain central.
-
-### Expose only read tools and tracked command execution
-
-```toml
-[security.tools]
-mode = "allow"
-items = ["@read", "execute-command"]
-```
-
-`@read` includes `get-command-result`, listing tools, capture tools, buffer read/search tools, and `socket-for-path`.
-
-### Override the tool surface for one process
-
-```bash
-TMUX_MCP_TOOLS=send-keys,paste-text tmux-mcp-rs
-TMUX_MCP_TOOLS=deny:@raw-input tmux-mcp-rs
-TMUX_MCP_TOOLS=allow:@read,execute-command tmux-mcp-rs
-```
-
-### Compile out raw input tools
-
-The default Cargo feature set includes `interactive` and `special-keys`.
-
-- `interactive` registers `send-keys`, `send-hex`, and `paste-text`.
-- `special-keys` registers `send-cancel`, `send-eof`, `send-escape`, `send-enter`, `send-tab`, `send-backspace`, `send-up`, `send-down`, `send-left`, `send-right`, `send-page-up`, `send-page-down`, `send-home`, and `send-end`.
-
-Disable those features to remove the tools from the binary:
-
-```bash
-# Filtered-only build: execute-command is the only shell-input path.
-cargo build --release --no-default-features --features rayon,rapidfuzz
-
-# Keep raw keystrokes but remove special-key helpers.
-cargo build --release --no-default-features --features rayon,rapidfuzz,interactive
-```
-
-`execute-command` is always registered and remains subject to `security.command_filter`.
-
-## MCP tool reference
-
-Tool availability depends on Cargo features and runtime policy. Runtime-denied tools are removed from the advertised MCP tool list and denied when called.
-
-### Tool groups
-
-| Group | Tools |
+| Setting | Highest precedence first |
 | --- | --- |
-| `@all` | Every known tool compiled into the binary. |
-| `@read` | `socket-for-path`, list/find tools, `capture-pane`, buffer read/search tools, and `get-command-result`. |
-| `@socket` | `socket-for-path`. |
-| `@list` | `list-sessions`, `find-session`, `list-windows`, `list-panes`, `list-clients`, `list-buffers`, `get-current-session`. |
-| `@execute` | `execute-command`, `get-command-result`, `cancel-command`. |
-| `@capture` | `capture-pane`. |
-| `@buffer-read` | `list-buffers`, `show-buffer`, `search-buffer`, `subsearch-buffer`. |
-| `@buffer-write` | `save-buffer`, `load-buffer`, `delete-buffer`, `set-buffer`, `append-buffer`, `rename-buffer`. |
-| `@create` | `create-session`, `create-window`. |
-| `@split` | `split-pane`. |
-| `@rename` | `rename-session`, `rename-window`, `rename-pane`. |
-| `@move` | `move-window`, `select-window`, `select-pane`, `resize-pane`, `zoom-pane`, `select-layout`, `join-pane`, `break-pane`, `swap-pane`, `set-synchronize-panes`. |
-| `@kill` | `kill-session`, `kill-window`, `kill-pane`, `detach-client`. |
-| `@interactive` | `send-keys`, `send-hex`, `paste-text`. |
-| `@special-keys` | `send-cancel`, `send-eof`, `send-escape`, `send-enter`, `send-tab`, `send-backspace`, `send-up`, `send-down`, `send-left`, `send-right`, `send-page-up`, `send-page-down`, `send-home`, `send-end`. |
-| `@raw-input` | All `@interactive` and `@special-keys` tools. |
+| Socket | Per-call `socket` where supported, `--socket`, `TMUX_MCP_SOCKET`, tmux default. Set `--socket /tmp/tmux-mcp-agent.sock` for the example above. |
+| SSH | `--ssh`, `[ssh].remote`, `TMUX_MCP_SSH`, local. Put the destination last; socket paths refer to the remote host. |
+| Shell | `[shell].type`, `--shell-type`, `auto`. Pin `bash`, `zsh` or `fish` only when that dialect is required. Rust callers use `ShellType::Unknown` for detection. |
+| Tools | `TMUX_MCP_TOOLS`, `[security.tools]`, deny nothing. `RUST_LOG` controls diagnostics on stderr. |
 
-### Tools by task
+By default security checks are enabled, coarse permissions are on and the command filter is off. `save-buffer` and `load-buffer` use a restricted temporary directory unless you configure allowed directories. Command patterns are not a shell sandbox. For a read-only profile set `TMUX_MCP_TOOLS=allow:@read`; to add execution without cancellation append `,execute-command`. Compile out interactive input with `cargo build --release --no-default-features --features rayon,rapidfuzz`.
 
-| Task | Tools |
-| --- | --- |
-| Socket utility | `socket-for-path` derives a deterministic `/tmp/<hash>.sock` path from a project path. |
-| Session management | `list-sessions`, `find-session`, `create-session`, `kill-session`, `get-current-session`, `rename-session`. |
-| Window management | `list-windows`, `create-window`, `kill-window`, `rename-window`, `move-window`, `select-window`, `select-layout`, `set-synchronize-panes`. |
-| Pane management | `list-panes`, `split-pane`, `kill-pane`, `rename-pane`, `capture-pane`, `select-pane`, `resize-pane`, `zoom-pane`, `join-pane`, `break-pane`, `swap-pane`. |
-| Command execution | `execute-command` returns `commandId` + `resourceUri`; prefer `resources/subscribe` then read on `resources/updated`, or `get-command-result` with `waitMs`. Use `cancel-command` with the same `commandId` and socket to request cancellation. |
-| Client management | `list-clients`, `detach-client`. |
-| Buffer inspection | `list-buffers`, `show-buffer`, `search-buffer`, `subsearch-buffer`. |
-| Buffer mutation | `save-buffer`, `load-buffer`, `delete-buffer`, `set-buffer`, `append-buffer`, `rename-buffer`. |
-| Raw input | `send-keys`, `paste-text`, `send-hex`, `send-cancel`, `send-eof`, `send-escape`, `send-enter`, `send-tab`, `send-backspace`, `send-up`, `send-down`, `send-left`, `send-right`, `send-page-up`, `send-page-down`, `send-home`, `send-end`. |
+### Rust callers
 
-Prefer `execute-command` with resource subscribe/read (or `get-command-result` + `waitMs`) for non-interactive commands. Tracked commands queue per pane. Use `capture-pane` for live progress only; do not treat pane DONE markers as authoritative. Use raw input tools only for prompts, REPLs, editors, pagers, and TUIs—and not while a tracked command is running on that pane.
+Use `tmux_mcp_rs::serve_stdio` to host the server. For direct tracking, create a `commands::CommandTracker` with `with_tracking`, submit `CommandSpec::new("%4", "pwd")`, then use the returned `CommandId` with `snapshot`, `wait` or `cancel`. Call `shutdown` before dropping the runtime. Low-level `tmux` process helpers are trusted Rust APIs outside MCP policy.
 
-Tracked command snapshots use `schemaVersion: 1`. Normal tracked commands reject embedded newlines, unquoted shell comment markers (`#`), and unquoted background operators (`&`) because those forms can bypass the tracking epilogue. `rawMode=true` and `noEnter=true` disable tracking. Those records remain `running` and cannot be cancelled by ID.
+## Navigation
 
-`cancel-command` removes queued work immediately. For running work it sends Ctrl-C once, only when tmux can distinguish a foreground job from the original shell. It can refuse a request during launch, for shell builtins, or in copy mode. A `running` response means the interrupt is pending. Wait for the command resource or `get-command-result` before reusing the pane. Repeating the request returns the current snapshot.
-
-After an interrupt, a shell-reported exit 130 means `cancelled`; other reported exits still mean `completed` or `failed`. If Ctrl-C skips the normal exit report, a one-shot Bash, Zsh, or Fish hook reports the status through the same side channel. Seeing a shell in the foreground does not establish completion.
-
-If tracking fails before the interrupt is confirmed, the running command and queued work get `tracking_error`. The tracker discards queued work without sending it and rejects new `execute-command` calls for that socket and pane, even after the command records expire. Use a new pane. Killing the old pane with `kill-pane` clears its reservation. To allow execution without cancellation, list `execute-command` and `get-command-result` individually instead of `@execute` in an allowlist.
-
-`show-buffer` reads at most 65,536 bytes by default. `search-buffer` defaults to 40 context bytes, 50 matches, and 65,536 scanned bytes per buffer; it returns byte offsets and resume cursors when results are truncated. Literal and regex search are always available. Fuzzy matching and similarity scores require the `rapidfuzz` Cargo feature, which is enabled by default.
-
-## MCP resource reference
-
-Server, pane, window, session, and client resources reflect the server's default socket. Tracked-command resources retain the effective socket recorded by their originating `execute-command`, including per-tool socket overrides. Resources are dynamically enumerated and filtered by the current security policy.
-
-Only tracked-command result resources support `resources/subscribe`; read the resource after a `notifications/resources/updated` event. Other resource URIs provide on-demand snapshots.
-
-| URI | Description |
-| --- | --- |
-| `tmux://server/info` | JSON with default socket and SSH context. |
-| `tmux://pane/{paneId}` | Last 200 lines from a pane as plain text. |
-| `tmux://pane/{paneId}/info` | Pane metadata as JSON. |
-| `tmux://pane/{paneId}/tail/{lines}` | Tail N lines from a pane as plain text. |
-| `tmux://pane/{paneId}/tail/{lines}/ansi` | Tail N lines from a pane with ANSI colors. |
-| `tmux://window/{windowId}/info` | Window metadata as JSON. |
-| `tmux://session/{sessionId}/tree` | Session, window, and pane snapshot as JSON. |
-| `tmux://clients` | tmux clients as JSON. |
-| `tmux://command/{commandId}/result` | Tracked command status and output. |
-
-## Remote and socket workflows
-
-### Remote SSH
-
-Use `--ssh` to run tmux commands on another machine. SSH authentication must be non-interactive, such as an agent or key-based login.
-
-```bash
-tmux-mcp-rs --ssh "user@host"
-```
-
-Pass SSH options before the destination:
-
-```bash
-tmux-mcp-rs --ssh "-i ~/.ssh/key user@host"
-```
-
-The connection string is split with shell-word rules. The destination should be the last token. The server quotes the remote tmux command before sending it to SSH, and the tmux version check applies to the remote tmux when it can be reached.
-
-### Remote plus isolated socket
-
-Create a dedicated tmux server on the remote host:
-
-```bash
-ssh user@host 'tmux -S /tmp/tmux-mcp-agent.sock -f /dev/null new-session -d -s workspace'
-```
-
-Start the local MCP server against that remote socket:
-
-```bash
-tmux-mcp-rs --ssh "user@host" --socket /tmp/tmux-mcp-agent.sock
-```
-
-Attach directly from a shell when needed:
-
-```bash
-ssh -t user@host 'tmux -S /tmp/tmux-mcp-agent.sock attach -t workspace'
-```
-
-### Socket isolation
-
-Use `--socket` or `TMUX_MCP_SOCKET` to keep one agent on one tmux server:
-
-```bash
-tmux-mcp-rs --socket /tmp/tmux-mcp-agent.sock
-```
-
-```bash
-TMUX_MCP_SOCKET=/tmp/tmux-mcp-agent.sock tmux-mcp-rs
-```
-
-Pre-create the session when you want a human-visible workspace before the MCP client starts:
-
-```bash
-tmux -S /tmp/tmux-mcp-agent.sock -f /dev/null new-session -d -s workspace
-TMUX_MCP_SOCKET=/tmp/tmux-mcp-agent.sock tmux-mcp-rs
-```
-
-### Docker and sockets
-
-The GHCR image includes tmux 3.x and defaults to **self-contained** sessions inside the container (`docker exec … tmux attach`). On Linux only, you can instead mount a host socket so the container MCP server drives a host tmux server—see [Installation → Docker](#docker) and [packaging/README.md](packaging/README.md#docker-image). Docker Desktop on macOS/Windows is not a reliable host-socket path; use a native install when you need easy local co-attach.
-
-## Agent workflow patterns
-
-The integration tests cover these tmux workflows:
-
-| Pattern | Tool surface |
-| --- | --- |
-| ID-first targeting | `list-windows`, `list-panes`, `rename-window`. |
-| Task-per-session layout | `create-session`, `create-window`, `split-pane`, `rename-pane`, list tools. |
-| Stateful shell context | `send-keys`, `capture-pane`. |
-| Continuous output pane | `send-keys`, `capture-pane`. |
-| Interactive prompt automation | `send-keys`, `capture-pane`. |
-| Interactive interrupts | `send-cancel`, `send-eof`, `capture-pane`. |
-| Synchronized panes broadcast | `set-synchronize-panes`, `send-keys`, `capture-pane`. |
-| Buffer handoff and search | `list-buffers`, `show-buffer`, `save-buffer`, `delete-buffer`, `search-buffer`, `subsearch-buffer`. |
-| Pane rearrangements | `split-pane`, `select-layout`, `swap-pane`, `break-pane`, `join-pane`. |
-| Metadata and zoom | Rename tools, `zoom-pane`, `resize-pane`, pane/window resources. |
-| Audit-ready context bundle | `execute-command`, `get-command-result`, `capture-pane`. |
-| Agent orchestration | `create-window`, `split-pane`, `execute-command`, `send-keys`, `capture-pane`. |
-
-For agent-facing tmux workflows, see:
-
-- [tmux-via-mcp](skills/tmux-via-mcp/SKILL.md)
-- [tmux-buffer-explorer](skills/tmux-buffer-explorer/SKILL.md)
-
-`tmux-buffer-explorer` uses tmux buffers as an external search space for large text. It is useful when an agent needs bounded search and follow-up slices instead of loading a whole buffer into context.
-
-## Development
-
-Build the binary:
-
-```bash
-cargo build --release
-```
-
-Run unit tests that do not require tmux:
-
-```bash
-cargo test --lib
-cargo test --test cli
-cargo test --test search
-```
-
-Run tmux-backed integration tests:
-
-```bash
-TMUX_MCP_INTEGRATION=1 cargo test --test integration
-```
-
-Integration tests create isolated tmux servers using temporary sockets and clean them up afterward.
-
-Run the same Rust checks as CI:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
-```
-
-Release notes and release packaging details live in [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE.md](docs/RELEASE.md).
-
-## Notes and limitations
-
-- tmux owns paste buffers, while this server retains tracked command snapshots in memory. `paste-text`, `set-buffer`, `append-buffer`, and large retained command outputs can still consume host memory. Tracked output is line-capped by `capture_max_lines`, but retained strings and individual line length are not byte-capped.
-- Buffer search streams large buffers through a temp file after `search.streaming_threshold_bytes`, but tmux buffers themselves are not evicted by size.
-- tmux rows are parsed from tab-delimited `-F` output. A literal tab inside a pane title, path, or similar field can shift later fields and produce malformed or skipped rows.
-- `paste-text` uses bracketed paste markers. Shells and programs that do not support bracketed paste may treat embedded newlines as Enter. On macOS, the default `/bin/bash` 3.2 does not support modern bracketed paste behavior; zsh or a newer bash is safer for multi-line input that should not submit line by line.
-- `save-buffer` writes to the tmux server filesystem, and `load-buffer` reads from it. Both are governed by `allow_capture`, `[security.tools]`, and `security.allowed_buffer_paths`. With the default enabled policy, callers use relative paths inside the local temp directory's `tmux-mcp-buffers/` sandbox or `/tmp/tmux-mcp-buffers/` over SSH; parent traversal and canonical or symlink escapes are rejected.
-- Command results are socket-bound. `get-command-result` must use the same effective socket as the original `execute-command` call.
-- Tracked command completion uses a private tmux exit buffer + `wait-for` signal, not forgeable pane scrollback. Optional START/DONE lines are for humans/debug only.
-- Interactive `send-keys`/`paste-text` during a tracked run on the same pane is undefined; wait for the command to finish or use another pane.
-- End-to-end SSH behavior is manually verified because CI does not provide a remote host.
-
-## Source anchors
-
-- CLI parsing and startup behavior: [src/main.rs](src/main.rs)
-- MCP tools, resources, and server instructions: [src/server.rs](src/server.rs)
-- Security policy and tool groups: [src/security.rs](src/security.rs)
-- Command tracking: [src/commands.rs](src/commands.rs)
-- tmux socket, SSH, and process wrapper behavior: [src/tmux.rs](src/tmux.rs)
-- Public data types: [src/types.rs](src/types.rs)
-- CLI tests: [tests/cli.rs](tests/cli.rs)
-- Integration workflows: [tests/integration.rs](tests/integration.rs)
-- Buffer search tests: [tests/search.rs](tests/search.rs)
-
-## License
-
-MIT License. See [LICENSE](LICENSE).
+- [Glossary](GLOSSARY.md) and [contributor guidance](AGENTS.md) explain ownership and verification.
+- [CLI](src/main.rs), [library](src/lib.rs), [MCP adapter](src/server.rs) and [policy](src/security.rs) define startup and tool availability.
+- [Tracker](src/commands.rs) and [tmux adapter](src/tmux.rs) own command outcomes and local or remote I/O.
+- [CLI tests](tests/cli.rs), [search tests](tests/search.rs) and [isolated tmux workflows](tests/integration.rs) cover the public interfaces.
+- [Release guide](docs/RELEASE.md) · [MIT license](LICENSE)
