@@ -482,6 +482,14 @@ async fn test_command_tracking(
     // r[verify tmux.command.capture]
     let output = completed_output(&tracker, cmd_id).await;
     assert_eq!(output, "hello-integration-test");
+    let spaced = tracker
+        .submit(CommandSpec::new(pane_id, "printf '  first  row\\n\\nlast  '").socket(socket))
+        .await
+        .expect("submit whitespace command");
+    assert_eq!(
+        completed_output(&tracker, spaced).await,
+        "  first  row\n\nlast  "
+    );
     let failed = tracker
         .submit(CommandSpec::new(pane_id, "echo success; sh -c 'exit 17'").socket(socket))
         .await

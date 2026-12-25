@@ -38,6 +38,8 @@ Version 2 snapshots identify the command and pane and report elapsed time and st
 r[tmux.command.capture]
 A final capture contains `text` and `truncated` or an `unavailable` reason, not invented empty output. The server keeps at most the last 64 KiB of attributable text on a UTF-8 boundary and does not recapture on later reads. This is a pane excerpt, not a separate stdout stream.
 
+tmux 3.0 can pad captured rows with spaces. When the command markers show padding, the tracker strips trailing spaces from completed rows, including any intentional spaces before a newline. Raw pane reads remain unchanged.
+
 r[tmux.command.cancel]
 `cancel-command` withdraws queued work or requests one interrupt for a verified foreground job. It can refuse an unsafe interrupt; `interrupt_pending` is not confirmation. Exit 130 after that interrupt means `cancelled`, but normal completion can win the race.
 

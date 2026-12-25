@@ -110,13 +110,20 @@ pub(super) fn extract(
     if !after.lines().next().unwrap_or_default().trim().is_empty() {
         return None;
     }
+    // tmux 3.0's capture-pane -J emits allocated cells, not just used
+    // cells. Neither marker prints spaces, so detect padding on the pane
+    // itself without changing raw captures or probing the client version.
+    let mut padded = after.starts_with(' ');
     let start = format!("{START}{id}");
     let mut offset = 0;
     let mut boundary = None;
     for line in before.split_inclusive('\n') {
         offset += line.len();
-        if line.trim_end() == start && boundary.replace(offset).is_some() {
-            return None;
+        if line.trim_end() == start {
+            if boundary.replace(offset).is_some() {
+                return None;
+            }
+            padded |= line[start.len()..].starts_with(' ');
         }
     }
     let body = match boundary {
@@ -130,6 +137,22 @@ pub(super) fn extract(
     {
         return None;
     }
+    // Only completed rows can have grid padding. Spaces immediately
+    // before DONE on an unterminated line belong to the command.
+    let mut normalized = String::new();
+    let body = if padded {
+        for line in body.split_inclusive('\n') {
+            if let Some(row) = line.strip_suffix('\n') {
+                normalized.push_str(row.trim_end_matches(' '));
+                normalized.push('\n');
+            } else {
+                normalized.push_str(line);
+            }
+        }
+        normalized.as_str()
+    } else {
+        body
+    };
     let body = body.strip_suffix('\n').unwrap_or(body);
     let mut cut = body.len().saturating_sub(64 * 1024);
     while !body.is_char_boundary(cut) {

@@ -55,17 +55,40 @@ jobs:
         run: cargo test --locked --all-targets ${{ matrix.flags }}
 
   integration:
-    name: Integration Tests (real tmux)
+    name: Integration Tests (tmux ${{ matrix.tmux }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tmux: '3.0'
+            sha256: 9edcd78df80962ee2e6471a8f647602be5ded62bb41c574172bb3dc3d0b9b4b4
+          - tmux: '3.5a'
+            sha256: 16216bd0877170dfcc64157085ba9013610b12b082548c7c9542cc0103198951
+          - tmux: '3.8'
+            sha256: e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Install tmux, Zsh and Fish
-        run: sudo apt-get update && sudo apt-get install -y tmux zsh fish
-      - name: Show tmux version
-        run: tmux -V
+      - name: Build pinned tmux and install test shells
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: ${{ matrix.tmux }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison libevent-dev libncurses-dev zsh fish
+          curl -fsSL --retry 3 "https://github.com/tmux/tmux/releases/download/$VERSION/tmux-$VERSION.tar.gz" -o tmux.tar.gz
+          echo "$SHA256  tmux.tar.gz" | sha256sum -c -
+          tar xzf tmux.tar.gz
+          cd "tmux-$VERSION"
+          ./configure CFLAGS=-O2
+          make -j2
+          echo "$PWD" >> "$GITHUB_PATH"
       - name: Run integration tests
         env:
           TMUX_MCP_INTEGRATION: "1"
-        run: cargo test --locked --test integration --test protocol
+        run: |
+          test "$(tmux -V)" = 'tmux ${{ matrix.tmux }}'
+          cargo test --locked --test integration --test protocol
