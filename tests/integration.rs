@@ -129,6 +129,25 @@ async fn wait_for_pane_output(
     }
 }
 
+// The side channel commits exit status before the final pane capture arrives.
+async fn completed_output(tracker: &tmux_mcp_rs::commands::CommandTracker, id: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let cmd = tracker.get_command(id).await.expect("tracked command");
+            if cmd.status.is_terminal() {
+                assert_eq!(cmd.status, CommandStatus::Completed);
+                assert_eq!(cmd.exit_code, Some(0));
+                if !cmd.output_truncated {
+                    return cmd.output.expect("captured output");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for command completion and output")
+}
+
 #[tokio::test]
 async fn test_smoke_tmux_available() {
     if !should_run_integration_tests() {
@@ -414,7 +433,6 @@ async fn test_execute_command_tracking() {
     let session_name = unique_session_name("cmd-test");
     fixture.track_session(&session_name);
 
-    use std::time::Duration;
     use tmux_mcp_rs::{commands::CommandTracker, tmux, types::ShellType};
 
     let socket = fixture.socket();
@@ -446,28 +464,9 @@ async fn test_execute_command_tracking() {
         .await
         .expect("execute command");
 
-    let timeout = Duration::from_secs(5);
-    let start = std::time::Instant::now();
-
-    loop {
-        if start.elapsed() > timeout {
-            panic!("Command did not complete within timeout");
-        }
-
-        if let Ok(Some(cmd)) = tracker.check_status(&cmd_id, socket_opt).await {
-            if cmd.status == tmux_mcp_rs::types::CommandStatus::Completed {
-                assert_eq!(cmd.exit_code, Some(0));
-                assert!(cmd
-                    .output
-                    .as_ref()
-                    .unwrap()
-                    .contains("hello-integration-test"));
-                break;
-            }
-        }
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    assert!(completed_output(&tracker, &cmd_id)
+        .await
+        .contains("hello-integration-test"));
 
     tmux::kill_session(&session.id, socket_opt)
         .await
@@ -1090,36 +1089,12 @@ async fn test_workflow_agent_orchestration() {
     let _ = wait_for_pane_output(&runner_pane, &tests_token, Duration::from_secs(3), socket).await;
     let _ = wait_for_pane_output(&logs_pane, &logs_token, Duration::from_secs(3), socket).await;
 
-    let timeout = Duration::from_secs(5);
-    let start = Instant::now();
-    loop {
-        if start.elapsed() > timeout {
-            panic!("Command did not complete within timeout");
-        }
-        if let Ok(Some(cmd)) = tracker.check_status(&server_cmd_id, socket_opt).await {
-            if cmd.status == tmux_mcp_rs::types::CommandStatus::Completed {
-                assert_eq!(cmd.exit_code, Some(0));
-                assert!(cmd.output.unwrap_or_default().contains(&server_token));
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    let start = Instant::now();
-    loop {
-        if start.elapsed() > timeout {
-            panic!("Command did not complete within timeout");
-        }
-        if let Ok(Some(cmd)) = tracker.check_status(&tests_cmd_id, socket_opt).await {
-            if cmd.status == tmux_mcp_rs::types::CommandStatus::Completed {
-                assert_eq!(cmd.exit_code, Some(0));
-                assert!(cmd.output.unwrap_or_default().contains(&tests_token));
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    assert!(completed_output(&tracker, &server_cmd_id)
+        .await
+        .contains(&server_token));
+    assert!(completed_output(&tracker, &tests_cmd_id)
+        .await
+        .contains(&tests_token));
 
     tmux::kill_session(&session.id, socket_opt)
         .await
@@ -1521,23 +1496,7 @@ async fn test_workflow_audit_context_bundle() {
         .await
         .expect("execute command");
 
-    let timeout = Duration::from_secs(5);
-    let start = Instant::now();
-    loop {
-        if start.elapsed() > timeout {
-            panic!("Command did not complete within timeout");
-        }
-
-        if let Ok(Some(cmd)) = tracker.check_status(&cmd_id, socket_opt).await {
-            if cmd.status == tmux_mcp_rs::types::CommandStatus::Completed {
-                let output = cmd.output.unwrap_or_default();
-                assert!(output.contains(&token));
-                break;
-            }
-        }
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    assert!(completed_output(&tracker, &cmd_id).await.contains(&token));
 
     let output = wait_for_pane_output(pane_id, &token, Duration::from_secs(2), socket).await;
     assert!(output.contains(&token));
