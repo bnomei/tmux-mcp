@@ -657,7 +657,7 @@ fn parse_created_window_line(output: &str, fallback_session_id: &str) -> Option<
     }
 }
 
-/// Parse `list-clients -F '#{client_tty}\t#{client_name}\t#{client_session}\t#{client_pid}\t#{?client_attached,1,0}'`
+/// Parse `list-clients -F '#{client_tty}\t#{client_name}\t#{client_session}\t#{client_pid}\t#{?session_id,1,0}'`
 pub fn parse_clients(output: &str) -> Vec<ClientInfo> {
     if output.is_empty() {
         return Vec::new();
@@ -787,10 +787,11 @@ pub async fn capture_pane(
 
 /// List attached clients; maps tmux "no clients" to an empty vec rather than error.
 pub async fn list_clients(socket: Option<&str>) -> Result<Vec<ClientInfo>> {
+    // tmux has no client_attached format; a session named "0" is falsey but its ID is not.
     let format =
-        "#{client_tty}\t#{client_name}\t#{client_session}\t#{client_pid}\t#{?client_attached,1,0}";
+        "#{client_tty}\t#{client_name}\t#{client_session}\t#{client_pid}\t#{?session_id,1,0}";
     match execute_tmux_with_socket(&["list-clients", "-F", format], socket).await {
-        Ok(output) => Ok(parse_clients(output.trim())),
+        Ok(output) => Ok(parse_clients(&output)),
         Err(Error::Tmux { ref message }) if message.contains("no clients") => Ok(Vec::new()),
         Err(e) => Err(e),
     }
@@ -2120,7 +2121,7 @@ pub async fn pane_info(pane_id: &str, socket: Option<&str>) -> Result<PaneInfo> 
     let format = "#{pane_id}\t#{window_id}\t#{session_id}\t#{?pane_active,1,0}\t#{pane_title}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_width}\t#{pane_height}\t#{pane_pid}\t#{?pane_in_mode,1,0}";
     let output =
         execute_tmux_with_socket(&["display-message", "-p", "-t", pane_id, format], socket).await?;
-    let parts: Vec<&str> = output.split('\t').collect();
+    let parts: Vec<&str> = output.trim_end_matches(['\r', '\n']).split('\t').collect();
     if parts.len() >= 11 {
         Ok(PaneInfo {
             id: parts[0].to_string(),
@@ -2148,7 +2149,7 @@ pub async fn window_info(window_id: &str, socket: Option<&str>) -> Result<Window
     let output =
         execute_tmux_with_socket(&["display-message", "-p", "-t", window_id, format], socket)
             .await?;
-    let parts: Vec<&str> = output.split('\t').collect();
+    let parts: Vec<&str> = output.trim_end_matches(['\r', '\n']).split('\t').collect();
     if parts.len() >= 10 {
         Ok(WindowInfo {
             id: parts[0].to_string(),
@@ -2169,12 +2170,26 @@ pub async fn window_info(window_id: &str, socket: Option<&str>) -> Result<Window
     }
 }
 
+// Even with separate argv entries tmux consumes a final semicolon as a command
+// separator. Most name/title arguments also expand formats such as #W.
+fn metadata_arg(value: &str, expands_formats: bool) -> String {
+    let mut arg = if expands_formats {
+        value.replace('#', "##")
+    } else {
+        value.to_owned()
+    };
+    if arg.ends_with(';') {
+        arg.insert(arg.len() - 1, '\\');
+    }
+    arg
+}
+
 /// Create a detached session (`new-session -d`) and return its parsed identity.
 ///
 /// Falls back to `list-sessions` when tmux omits `-P` format output.
 pub async fn create_session(name: &str, socket: Option<&str>) -> Result<Session> {
     let format = "#{session_id}\t#{session_name}\t#{?session_attached,1,0}\t#{session_windows}";
-    let session_arg = format!("-s{name}");
+    let session_arg = format!("-s{}", metadata_arg(name, true));
     let output = execute_tmux_with_socket(
         &["new-session", "-d", "-P", "-F", format, &session_arg],
         socket,
@@ -2197,7 +2212,7 @@ pub async fn create_session(name: &str, socket: Option<&str>) -> Result<Session>
 /// Create a named window in a session; falls back to listing when `-P` output is empty.
 pub async fn create_window(session_id: &str, name: &str, socket: Option<&str>) -> Result<Window> {
     let format = "#{window_id}\t#{window_name}\t#{?window_active,1,0}";
-    let name_arg = format!("-n{name}");
+    let name_arg = format!("-n{}", metadata_arg(name, true));
     let output = execute_tmux_with_socket(
         &[
             "new-window",
@@ -2212,7 +2227,12 @@ pub async fn create_window(session_id: &str, name: &str, socket: Option<&str>) -
     )
     .await?;
 
-    if let Some(window) = parse_windows(output.trim(), session_id).into_iter().next() {
+    if let Some(mut window) = parse_windows(output.trim(), session_id).into_iter().next() {
+        // tmux 3.0 takes new-window -n literally, but expands rename-window.
+        if window.name != name && window.name == name.replace('#', "##") {
+            rename_window(&window.id, name, socket).await?;
+            window.name = name.to_owned();
+        }
         return Ok(window);
     }
 
@@ -2517,7 +2537,8 @@ pub async fn get_current_session(socket: Option<&str>) -> Result<Session> {
 
 /// Change a session's display name.
 pub async fn rename_session(session_id: &str, name: &str, socket: Option<&str>) -> Result<()> {
-    execute_tmux_with_socket(&["rename-session", "-t", session_id, "--", name], socket).await?;
+    let name = metadata_arg(name, true);
+    execute_tmux_with_socket(&["rename-session", "-t", session_id, "--", &name], socket).await?;
     Ok(())
 }
 
@@ -2616,8 +2637,12 @@ pub async fn break_pane(pane_id: &str, name: Option<&str>, socket: Option<&str>)
         .collect();
 
     let format = "#{window_id}\t#{window_name}\t#{?window_active,1,0}\t#{session_id}";
+    // Without -t tmux may put the new window in a different, more recent session.
+    let target = format!("{}:", source_pane.session_id);
     let mut args = vec!["break-pane", "-P", "-F", format, "-s", pane_id];
-    if let Some(name) = name {
+    args.extend(["-t", &target]);
+    let name_arg = name.map(|name| metadata_arg(name, false));
+    if let Some(name) = name_arg.as_deref() {
         args.push("-n");
         args.push(name);
     }
@@ -2678,13 +2703,15 @@ pub async fn set_synchronize_panes(
 
 /// Change a window's display name.
 pub async fn rename_window(window_id: &str, name: &str, socket: Option<&str>) -> Result<()> {
-    execute_tmux_with_socket(&["rename-window", "-t", window_id, "--", name], socket).await?;
+    let name = metadata_arg(name, true);
+    execute_tmux_with_socket(&["rename-window", "-t", window_id, "--", &name], socket).await?;
     Ok(())
 }
 
 /// Set a pane title via `select-pane -T`.
 pub async fn rename_pane(pane_id: &str, title: &str, socket: Option<&str>) -> Result<()> {
-    execute_tmux_with_socket(&["select-pane", "-t", pane_id, "-T", title], socket).await?;
+    let title = metadata_arg(title, true);
+    execute_tmux_with_socket(&["select-pane", "-t", pane_id, "-T", &title], socket).await?;
     Ok(())
 }
 
@@ -3098,6 +3125,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_clients_keeps_control_client_with_empty_tty() {
+        let mut stub = TmuxStub::new();
+        stub.set_var(
+            "TMUX_STUB_LIST_CLIENTS",
+            "\tclient-123\tCafé #1\t123\t1\n/dev/pts/1\t/dev/pts/1\t0\t456\t1\n",
+        );
+
+        let clients = list_clients(None).await.unwrap();
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].tty, "");
+        assert_eq!(clients[0].name, "client-123");
+        assert_eq!(clients[0].session_name, "Café #1");
+        assert_eq!(clients[0].pid, Some(123));
+        assert!(clients[0].attached);
+        assert_eq!(clients[1].session_name, "0");
+    }
+
+    #[tokio::test]
+    async fn pane_info_parses_copy_mode_with_line_ending() {
+        let mut stub = TmuxStub::new();
+        stub.set_var(
+            "TMUX_STUB_PANE_INFO_OUTPUT",
+            "%1\t@1\t$0\t1\tα 🌲, #2\t/tmp\tbash\t80\t24\t1234\t1\n",
+        );
+
+        let pane = pane_info("%1", None).await.unwrap();
+        assert_eq!(pane.title, "α 🌲, #2");
+        assert!(pane.in_mode);
+    }
+
+    #[tokio::test]
+    async fn window_info_returns_active_pane_id_without_line_ending() {
+        let mut stub = TmuxStub::new();
+        stub.set_var(
+            "TMUX_STUB_WINDOW_INFO_OUTPUT",
+            "@1\tCafé 🍵: #2\t$0\t1\tlayout\t2\t80\t24\t0\t%1\r\n",
+        );
+
+        let window = window_info("@1", None).await.unwrap();
+        assert_eq!(window.name, "Café 🍵: #2");
+        assert_eq!(window.active_pane_id, "%1");
+    }
+
+    #[tokio::test]
     async fn execute_tmux_spawn_error() {
         let mut stub = TmuxStub::new();
         stub.set_var("PATH", "/nonexistent");
@@ -3218,6 +3289,22 @@ mod tests {
             .expect("create remote dir");
 
         assert!(nested.is_dir());
+    }
+
+    #[test]
+    fn metadata_arg_preserves_literal_punctuation() {
+        assert_eq!(metadata_arg("Café; 東京", true), "Café; 東京");
+        assert_eq!(metadata_arg("α #Work;", true), "α ##Work\\;");
+        assert_eq!(metadata_arg("α #Work;", false), "α #Work\\;");
+    }
+
+    #[tokio::test]
+    async fn create_window_corrects_unexpanded_name_on_tmux_3_0() {
+        let mut stub = TmuxStub::new();
+        stub.set_var("TMUX_STUB_NEW_WINDOW_OUTPUT", "@9\t🍵 ##Work;\t1\n");
+        let window = create_window("$0", "🍵 #Work;", None).await.unwrap();
+        assert_eq!(window.name, "🍵 #Work;");
+        assert_eq!(window.id, "@9");
     }
 
     #[tokio::test]
