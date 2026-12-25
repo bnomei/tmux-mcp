@@ -161,7 +161,13 @@ case "$cmd" in
       printf '%s\n' "delete-buffer $*" >> "$TMUX_STUB_DELETE_BUFFER_LOG"
     fi
     ;;
-  kill-session|kill-window|kill-pane|rename-window|rename-pane|rename-session|move-window|select-pane|select-window|select-layout|join-pane|swap-pane|resize-pane|set-option|detach-client|save-buffer|set-buffer|load-buffer|delete-buffer)
+  load-buffer)
+    if [ -n "${TMUX_STUB_LOAD_LOG:-}" ]; then
+      head -c 262144 /dev/zero >&2
+    fi
+    cat > "${TMUX_STUB_LOAD_LOG:-/dev/null}"
+    ;;
+  kill-session|kill-window|kill-pane|rename-window|rename-pane|rename-session|move-window|select-pane|select-window|select-layout|join-pane|swap-pane|resize-pane|set-option|detach-client|save-buffer|set-buffer)
     ;;
   *)
     echo "unknown command: $cmd" 1>&2

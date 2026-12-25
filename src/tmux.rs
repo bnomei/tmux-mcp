@@ -252,18 +252,19 @@ fn build_remote_command(program: &str, args: &[&str]) -> String {
 fn build_tmux_command(args: &[&str], socket: Option<&str>) -> Result<Command> {
     let socket_args = get_socket_args(socket);
 
-    if let Some(mut ssh_args) = get_ssh_args()? {
+    let mut command = if let Some(mut ssh_args) = get_ssh_args()? {
         ssh_args.push(build_remote_tmux_command(&socket_args, args));
         let mut cmd = Command::new("ssh");
         cmd.args(&ssh_args);
-        Ok(cmd)
+        cmd
     } else {
-        let mut tmux_args = socket_args;
-        tmux_args.extend(args.iter().map(|arg| (*arg).to_string()));
         let mut cmd = Command::new("tmux");
-        cmd.args(&tmux_args);
-        Ok(cmd)
-    }
+        cmd.args(socket_args).args(args);
+        cmd
+    };
+    // Only explicit uploads may read stdin. Never inherit the MCP transport.
+    command.kill_on_drop(true).stdin(Stdio::null());
+    Ok(command)
 }
 
 /// Spawn local or SSH-wrapped tmux under the global concurrency semaphore.
@@ -287,17 +288,22 @@ async fn run_tmux_with_socket(
             .map_err(|e| Error::Tmux {
                 message: format!("failed to spawn tmux: {e}"),
             })?;
-        if let Some(mut child_stdin) = child.stdin.take() {
-            child_stdin
-                .write_all(input)
-                .await
-                .map_err(|e| Error::Tmux {
-                    message: format!("failed to write tmux stdin: {e}"),
-                })?;
-        }
-        child.wait_with_output().await.map_err(|e| Error::Tmux {
+        // SSH can fill stderr before reading the payload. Drain both output
+        // pipes during the write and send EOF as soon as the write completes.
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        let (written, output) = tokio::join!(
+            async move { pipe.write_all(input).await },
+            child.wait_with_output()
+        );
+        let output = output.map_err(|e| Error::Tmux {
             message: format!("failed to wait for tmux: {e}"),
-        })?
+        })?;
+        if output.status.success() {
+            written.map_err(|e| Error::Tmux {
+                message: format!("failed to write tmux stdin: {e}"),
+            })?;
+        }
+        output
     } else {
         command
             .stdout(Stdio::piped())
@@ -2318,8 +2324,6 @@ pub fn wait_signal_name(secret: &str) -> String {
 /// Does **not** use the global tmux semaphore so long waits do not stall other ops.
 pub async fn wait_for_signal(channel: &str, socket: Option<&str>) -> Result<()> {
     let mut command = build_tmux_command(&["wait-for", channel], socket)?;
-    // An interrupted interactive shell may never signal this waiter.
-    command.kill_on_drop(true);
     let output = command.output().await.map_err(|e| Error::Tmux {
         message: format!("failed to run tmux wait-for: {e}"),
     })?;
@@ -2853,6 +2857,24 @@ mod tests {
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("-l -- hello"));
+    }
+
+    #[tokio::test]
+    async fn test_upload_drains_diagnostics_while_writing_stdin() {
+        let mut stub = TmuxStub::new();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("upload");
+        stub.set_var("TMUX_STUB_LOAD_LOG", &path);
+        stub.set_var("TMUX_MCP_SSH", "test-host");
+        let bytes = vec![0xab; 1_048_576];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            set_buffer_bytes("test", &bytes, None),
+        )
+        .await
+        .expect("upload stalled on full pipes")
+        .unwrap();
+        assert!(fs::read(path).unwrap() == bytes);
     }
 
     #[tokio::test]
