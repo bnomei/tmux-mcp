@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
 ### Added
 - `cancel-command` in `@execute` removes queued commands by ID or requests
   Ctrl-C for a running foreground job. The command snapshot stays `running`
@@ -14,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interrupt blocks further command dispatch on that pane.
 
 ### Fixed
+- Fixed Windows compilation when selecting the default tmux socket.
 - Command snapshots now serialize tracking failures as `tracking_error`,
   matching the documented status and command acceptance responses.
 - Corrected `capture-pane` docs: negative offsets count back from the first
